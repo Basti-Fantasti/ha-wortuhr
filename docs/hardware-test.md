@@ -37,9 +37,12 @@ Notifications nicht mehr aktiv.
 - Geht die Uhr dabei an? ________
 
 ## T7 Minimale Befehlspause
-`repl`: `darker*30`, `delay <d>`, `brighter*3`. Zählen, ob genau 3 Stufen heller.
+`repl`: `delay 300`, `darker*30`, `delay <d>`, `brighter*3`. Zählen, ob genau 3 Stufen heller.
 Für d = 300, 150, 100, 50, 20 wiederholen.
-- Kleinste Pause ohne verlorene Befehle: ____ ms → Default = doppelter Wert, mind. 100 ms
+Die SENT-Zeilen zeigen den tatsächlich gemessenen Abstand (`+…ms`). Diesen Wert eintragen, nicht `d`.
+Windows rundet kurze Pausen auf etwa 16 ms auf. Home Assistant nutzt einen anderen Bluetooth-Stack,
+der Wert ist deshalb nur ein Richtwert.
+- Kleinste gemessene Pause ohne verlorene Befehle: ____ ms → Default = doppelter Wert, mind. 100 ms
 
 ## T8 Bedeutung von Region, Mode, Time, Seconds
 Jede Taste einmal per `repl` senden und beobachten.
@@ -50,6 +53,8 @@ Jede Taste einmal per `repl` senden und beobachten.
 
 ## T9 Dauerverbindung
 `uv run tools/clt_probe.py listen <MAC> --seconds 900`
+Ein Verbindungsabbruch durch das Modul erscheint als `DISCONNECTED (link lost …)`.
+`disconnected (requested)` am Ende ist das normale Beenden.
 - Trennt das Modul von sich aus? Nach wie vielen Sekunden? ________
 - Funktioniert die IR-Fernbedienung, solange BLE verbunden ist? ________
 
