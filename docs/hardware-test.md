@@ -39,7 +39,8 @@ Notifications nicht mehr aktiv.
 ## T7 Minimale Befehlspause
 `repl`: `delay 300`, `darker*30`, `delay <d>`, `brighter*3`. Zählen, ob genau 3 Stufen heller.
 Für d = 300, 150, 100, 50, 20 wiederholen.
-Die SENT-Zeilen zeigen den tatsächlich gemessenen Abstand (`+…ms`). Diesen Wert eintragen, nicht `d`.
+Die SENT-Zeilen zeigen den tatsächlich gemessenen Abstand (`+…ms`). Den Wert der 2. und 3. Zeile
+eintragen, nicht `d`. Die 1. Zeile misst den Abstand zur vorherigen Eingabe.
 Windows rundet kurze Pausen auf etwa 16 ms auf. Home Assistant nutzt einen anderen Bluetooth-Stack,
 der Wert ist deshalb nur ein Richtwert.
 - Kleinste gemessene Pause ohne verlorene Befehle: ____ ms → Default = doppelter Wert, mind. 100 ms
