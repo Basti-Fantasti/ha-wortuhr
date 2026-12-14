@@ -26,6 +26,7 @@ from types import ModuleType
 
 from bleak import BleakClient, BleakScanner
 from bleak.backends.characteristic import BleakGATTCharacteristic
+from bleak.exc import BleakError
 
 PROTOCOL_PATH = (
     Path(__file__).resolve().parent.parent / "custom_components" / "clt_wortuhr" / "protocol.py"
@@ -70,27 +71,75 @@ async def cmd_scan(args: argparse.Namespace) -> None:
             print(f"      manufacturer_data={ {k: v.hex() for k, v in adv.manufacturer_data.items()} }")
 
 
-async def _connect(address: str) -> BleakClient:
-    log(f"Looking for {address} ...")
-    device = await BleakScanner.find_device_by_address(address, timeout=15.0)
-    if device is None:
-        raise SystemExit(f"Device {address} not found")
-    client = BleakClient(device, disconnected_callback=lambda _c: log("DISCONNECTED"))
-    await client.connect()
-    log(f"Connected to {device.name} ({address})")
+BLE_ERRORS = (BleakError, OSError, TimeoutError)
+
+
+class Link:
+    """Connection bookkeeping shared with the disconnect callback."""
+
+    requested_disconnect = False
+    connected_at = 0.0
+    last_write: float | None = None
+
+
+class SendFailed(Exception):
+    """A write failed after `sent` successful repetitions."""
+
+    def __init__(self, sent: int, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.sent = sent
+
+
+def on_disconnect(_client: BleakClient) -> None:
+    if Link.requested_disconnect:
+        log("disconnected (requested)")
+    else:
+        log(f"DISCONNECTED (link lost after {time.monotonic() - Link.connected_at:.1f}s connected)")
+
+
+async def _enable_notify(client: BleakClient) -> None:
     try:
         await client.start_notify(P.CHAR_UUID, on_notify)
         log("Notifications enabled")
     except Exception as err:  # noqa: BLE001 - probe tool, report and go on
         log(f"Notifications not available: {err}")
+
+
+async def _establish(client: BleakClient) -> None:
+    Link.requested_disconnect = False
+    await client.connect()
+    Link.connected_at = time.monotonic()
+
+
+async def _disconnect(client: BleakClient) -> None:
+    Link.requested_disconnect = True
+    await client.disconnect()
+
+
+async def _connect(address: str) -> BleakClient:
+    log(f"Looking for {address} ...")
+    device = await BleakScanner.find_device_by_address(address, timeout=15.0)
+    if device is None:
+        raise SystemExit(f"Device {address} not found")
+    client = BleakClient(device, disconnected_callback=on_disconnect)
+    await _establish(client)
+    log(f"Connected to {device.name} ({address})")
+    await _enable_notify(client)
     return client
 
 
 async def _write(client: BleakClient, command: object, repeat: int, delay_ms: int) -> None:
     for index in range(repeat):
-        await client.write_gatt_char(P.CHAR_UUID, P.encode(command), response=False)
-        log(f"SENT {command.name} ({index + 1}/{repeat})")
-        await asyncio.sleep(delay_ms / 1000)
+        if index:
+            await asyncio.sleep(delay_ms / 1000)
+        try:
+            await client.write_gatt_char(P.CHAR_UUID, P.encode(command), response=False)
+        except BLE_ERRORS as err:
+            raise SendFailed(index, err) from err
+        now = time.perf_counter()
+        gap = "" if Link.last_write is None else f" +{(now - Link.last_write) * 1000:.1f}ms"
+        Link.last_write = now
+        log(f"SENT {command.name} ({index + 1}/{repeat}){gap}")
 
 
 async def cmd_services(args: argparse.Namespace) -> None:
@@ -101,20 +150,22 @@ async def cmd_services(args: argparse.Namespace) -> None:
             for char in service.characteristics:
                 print(f"  Char {char.uuid}  props={char.properties}  handle={char.handle}")
     finally:
-        await client.disconnect()
+        await _disconnect(client)
 
 
 async def cmd_send(args: argparse.Namespace) -> None:
     commands = [P.parse_command(text) for text in args.commands]
     client = await _connect(args.address)
     try:
-        for command in commands:
+        for index, command in enumerate(commands):
+            if index:
+                await asyncio.sleep(args.delay / 1000)
             await _write(client, command, args.repeat, args.delay)
         if args.listen:
             log(f"Listening {args.listen}s for notifications ...")
             await asyncio.sleep(args.listen)
     finally:
-        await client.disconnect()
+        await _disconnect(client)
 
 
 async def cmd_listen(args: argparse.Namespace) -> None:
@@ -123,7 +174,7 @@ async def cmd_listen(args: argparse.Namespace) -> None:
         log(f"Listening {args.seconds}s. Use the IR remote now to see if the clock reports anything.")
         await asyncio.sleep(args.seconds)
     finally:
-        await client.disconnect()
+        await _disconnect(client)
 
 
 REPL_HELP = """Commands:
@@ -200,12 +251,26 @@ async def cmd_repl(args: argparse.Namespace) -> None:
             if repeat is None:
                 print(f"invalid repeat count {count!r}, use a positive integer")
                 continue
-            if not client.is_connected:
-                log("Reconnecting ...")
-                await client.connect()
-            await _write(client, command, repeat, delay)
+            try:
+                if not client.is_connected:
+                    log("Reconnecting ...")
+                    await _establish(client)
+                    log("Reconnected")
+                    await _enable_notify(client)
+                await _write(client, command, repeat, delay)
+            except SendFailed as err:
+                log(f"SEND FAILED after {err.sent}/{repeat}: {err}")
+            except BLE_ERRORS as err:
+                log(f"SEND FAILED after 0/{repeat}: {err}")
     finally:
-        await client.disconnect()
+        await _disconnect(client)
+
+
+def _positive_int(text: str) -> int:
+    value = _parse_int(text, 1)
+    if value is None:
+        raise argparse.ArgumentTypeError(f"must be an integer >= 1, got {text!r}")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -224,8 +289,8 @@ def build_parser() -> argparse.ArgumentParser:
     send = sub.add_parser("send", help="send one or more commands")
     send.add_argument("address")
     send.add_argument("commands", nargs="+", help="command names or numeric codes")
-    send.add_argument("--repeat", type=int, default=1)
-    send.add_argument("--delay", type=int, default=300, help="pause after each command in ms")
+    send.add_argument("--repeat", type=_positive_int, default=1)
+    send.add_argument("--delay", type=int, default=300, help="pause between commands in ms")
     send.add_argument("--listen", type=float, default=0.0, help="seconds to wait for notifications")
     send.set_defaults(func=cmd_send)
 
@@ -248,6 +313,9 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nInterrupted", file=sys.stderr)
         sys.exit(130)
+    except (ValueError, *BLE_ERRORS) as err:
+        print(f"error: {err}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
