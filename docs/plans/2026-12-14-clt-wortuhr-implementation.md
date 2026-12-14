@@ -1,0 +1,4635 @@
+# CLT Wortuhr Integration Implementation Plan
+
+> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+
+**Goal:** HACS-Integration `clt_wortuhr`, die CLT-Wortuhren über ihr BLE-Modul (`BT15xxx`) steuert, mit
+Fernbedienungs- und Kachelkarte. Zuerst entsteht ein Testskript, mit dem die offenen Hardwarefragen an
+einer echten Uhr geklärt werden.
+
+**Architecture:** Reine Python-Module ohne HA-Abhängigkeit (`protocol.py`, `state.py`, `client.py`)
+enthalten Protokoll, Zustandslogik und BLE-Client. Darüber liegt eine dünne HA-Schicht (`coordinator.py`,
+Plattformen, Config Flow). Die Karten sind Lit-Komponenten in TypeScript, gebündelt in eine JS-Datei,
+die die Integration selbst registriert. Design: `docs/plans/2026-12-14-clt-wortuhr-ha-integration-design.md`.
+
+**Tech Stack:** Python 3.13, Home Assistant ≥ 2025.1, bleak, bleak-retry-connector, pytest +
+pytest-homeassistant-custom-component (über uv, in WSL), TypeScript, Lit 3, Rollup.
+
+---
+
+## Arbeitsumgebung und Konventionen
+
+- **Python-Tests laufen in WSL.** Home Assistant lässt sich unter Windows nicht als Testumgebung
+  installieren. Alle `pytest`-Aufrufe gehen über `tools/run-tests.ps1` (Task 1), das in WSL mit einer
+  eigenen venv `.venv-linux` arbeitet.
+- **Das Testskript `tools/clt_probe.py` läuft unter Windows**, denn dort ist der Bluetooth-Adapter.
+  WSL hat keinen Zugriff auf Bluetooth.
+- **Immer `uv`**, nie `pip` oder nacktes `python`.
+- **Commits:** Vor dem ersten Commit einer Sitzung den git-config-Skill anwenden. Commit-Messages im
+  Imperativ, auf Englisch, ohne KI-Hinweis.
+- **Frontend-Tasks:** Beim Umsetzen der Karten den ui-taste-skill anwenden. Der Code im Plan ist die
+  funktionale Grundlage, Feinschliff am Aussehen ist erlaubt, solange Struktur und Verhalten gleich bleiben.
+- **README und Hilfetexte:** stop-slop-Skill anwenden.
+
+## Phasen
+
+| Phase | Tasks | Ergebnis |
+|---|---|---|
+| 0 | 1–4 | Projektgerüst, Protokollmodul, Testskript, Hardwaretest-Protokoll |
+| **Checkpoint** | 5 | Hardwaretest an der Uhr, Ergebnisse fließen in Defaults ein |
+| 1 | 6–8 | Zustandslogik und BLE-Client, ohne HA |
+| 2 | 9–17 | HA-Integration |
+| 3 | 18–22 | Dashboard-Karten |
+| 4 | 23–25 | HACS, CI, README, Abnahme in HA |
+
+---
+
+# Phase 0: Protokoll und Testskript
+
+### Task 1: Projektgerüst
+
+**Files:**
+- Create: `pyproject.toml`
+- Create: `tools/run-tests.ps1`
+- Create: `custom_components/clt_wortuhr/__init__.py` (vorerst leer bis auf Docstring)
+- Create: `tests/__init__.py`, `tests/conftest.py`
+- Modify: `.gitignore`
+
+**Step 1: `pyproject.toml` anlegen**
+
+```toml
+[project]
+name = "ha-wortuhr"
+version = "0.1.0"
+description = "Home Assistant integration for CLT word clocks with BLE module"
+requires-python = ">=3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest-homeassistant-custom-component",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+```
+
+**Step 2: `.gitignore` erweitern**
+
+```gitignore
+resource/
+.venv/
+.venv-linux/
+__pycache__/
+.pytest_cache/
+node_modules/
+```
+
+**Step 3: `tools/run-tests.ps1` anlegen**
+
+```powershell
+# Runs the Python test suite inside WSL, where Home Assistant can be installed.
+# Usage: .\tools\run-tests.ps1 [pytest args]
+$ErrorActionPreference = "Stop"
+$pytestArgs = $args -join " "
+wsl -e bash -lc "cd /mnt/d/git_local/ha-wortuhr && export UV_PROJECT_ENVIRONMENT=.venv-linux && uv run pytest $pytestArgs"
+exit $LASTEXITCODE
+```
+
+**Step 4: Paket und Test-Conftest anlegen**
+
+`custom_components/clt_wortuhr/__init__.py`:
+
+```python
+"""CLT word clock integration."""
+```
+
+`tests/__init__.py`: leer.
+
+`tests/conftest.py`:
+
+```python
+"""Shared pytest configuration."""
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(enable_custom_integrations):
+    """Load integrations from custom_components in every test."""
+    return
+```
+
+**Step 5: Abhängigkeiten in WSL installieren und leeren Testlauf prüfen**
+
+Run: `.\tools\run-tests.ps1 -q`
+Expected: uv legt `.venv-linux` an, installiert Home Assistant. pytest meldet `no tests ran` (Exit-Code 5).
+Das ist hier in Ordnung.
+
+**Step 6: Commit**
+
+```bash
+git add pyproject.toml uv.lock .gitignore tools/run-tests.ps1 custom_components tests
+git commit -m "Add project skeleton with uv and WSL test runner"
+```
+
+---
+
+### Task 2: Protokollmodul
+
+`protocol.py` darf **nichts** aus dem Paket importieren. Das Testskript lädt die Datei direkt über ihren Pfad.
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/protocol.py`
+- Test: `tests/test_protocol.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for the wire protocol."""
+
+import pytest
+
+from custom_components.clt_wortuhr.protocol import (
+    COLOR_HS,
+    Command,
+    brightness_to_level,
+    encode,
+    level_to_brightness,
+    nearest_color,
+    parse_command,
+)
+
+
+def test_encode_power() -> None:
+    assert encode(Command.POWER) == b"16769055\n"
+
+
+def test_all_24_commands_are_unique() -> None:
+    assert len(Command) == 24
+    assert len({c.value for c in Command}) == 24
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("power", Command.POWER), ("DARKER", Command.DARKER), ("16769055", Command.POWER)],
+)
+def test_parse_command(text: str, expected: Command) -> None:
+    assert parse_command(text) is expected
+
+
+def test_parse_command_unknown() -> None:
+    with pytest.raises(ValueError):
+        parse_command("banana")
+
+
+@pytest.mark.parametrize(
+    ("hs", "expected"),
+    [
+        ((2.0, 95.0), Command.RED),
+        ((355.0, 80.0), Command.RED),
+        ((118.0, 70.0), Command.GREEN),
+        ((235.0, 100.0), Command.DARK_BLUE),
+        ((205.0, 60.0), Command.LIGHT_BLUE),
+        ((58.0, 90.0), Command.YELLOW),
+        ((315.0, 90.0), Command.PINK),
+        ((100.0, 10.0), Command.WHITE),
+    ],
+)
+def test_nearest_color(hs: tuple[float, float], expected: Command) -> None:
+    assert nearest_color(*hs) is expected
+
+
+def test_color_table_has_seven_colors() -> None:
+    assert len(COLOR_HS) == 7
+
+
+@pytest.mark.parametrize(
+    ("brightness", "steps", "level"),
+    [(255, 10, 10), (1, 10, 1), (128, 10, 5), (0, 10, 1), (255, 4, 4)],
+)
+def test_brightness_to_level(brightness: int, steps: int, level: int) -> None:
+    assert brightness_to_level(brightness, steps) == level
+
+
+def test_level_to_brightness_round_trip() -> None:
+    for steps in (4, 10, 16):
+        for level in range(1, steps + 1):
+            assert brightness_to_level(level_to_brightness(level, steps), steps) == level
+```
+
+**Step 2: Test laufen lassen, er muss fehlschlagen**
+
+Run: `.\tools\run-tests.ps1 tests/test_protocol.py -q`
+Expected: FAIL mit `ModuleNotFoundError: No module named 'custom_components.clt_wortuhr.protocol'`
+
+**Step 3: Implementierung**
+
+```python
+"""Wire protocol of the CLT word clock Bluetooth module.
+
+The clock uses an HM-10 compatible BLE UART module. Every key of the original
+IR remote is sent as its NEC code, written as a decimal ASCII string with a
+trailing newline. The clock never reports its state.
+
+This module must not import anything from Home Assistant or from this package:
+tools/clt_probe.py loads it directly by file path.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+
+SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb"
+CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
+NAME_PREFIX = "BT15"
+
+WHITE_SATURATION_LIMIT = 25.0
+
+
+class Command(Enum):
+    """Keys of the CLT remote and their NEC codes."""
+
+    TIME = 16752735
+    REGION = 16720095
+    SECONDS = 16736415
+    POWER = 16769055
+    RED = 16748655
+    GREEN = 16716015
+    DARK_BLUE = 16732335
+    PINK = 16764975
+    WHITE = 16756815
+    LIGHT_BLUE = 16724175
+    YELLOW = 16740495
+    RAINBOW = 16773135
+    NORMAL = 16754775
+    FADE = 16722135
+    MATRIX = 16738455
+    SLIDE = 16771095
+    HOUR_PLUS = 16750695
+    HOUR_MINUS = 16746615
+    MINUTE_PLUS = 16718055
+    MINUTE_MINUS = 16713975
+    BRIGHTER = 16734375
+    DARKER = 16730295
+    LDR = 16767015
+    MODE = 16762935
+
+
+# Hue/saturation the clock colors are shown with in Home Assistant.
+COLOR_HS: dict[Command, tuple[float, float]] = {
+    Command.RED: (0.0, 100.0),
+    Command.YELLOW: (60.0, 100.0),
+    Command.GREEN: (120.0, 100.0),
+    Command.LIGHT_BLUE: (200.0, 100.0),
+    Command.DARK_BLUE: (240.0, 100.0),
+    Command.PINK: (320.0, 100.0),
+    Command.WHITE: (0.0, 0.0),
+}
+
+TRANSITION_COMMANDS: tuple[Command, ...] = (
+    Command.NORMAL,
+    Command.FADE,
+    Command.MATRIX,
+    Command.SLIDE,
+)
+
+
+def encode(command: Command) -> bytes:
+    """Return the bytes written to the UART characteristic."""
+    return f"{command.value}\n".encode("ascii")
+
+
+def parse_command(text: str) -> Command:
+    """Parse a command name (any case) or its numeric code."""
+    cleaned = text.strip()
+    if cleaned.isdigit():
+        return Command(int(cleaned))
+    try:
+        return Command[cleaned.upper()]
+    except KeyError as err:
+        raise ValueError(f"Unknown command: {text}") from err
+
+
+def _hue_distance(a: float, b: float) -> float:
+    diff = abs(a - b) % 360.0
+    return min(diff, 360.0 - diff)
+
+
+def nearest_color(hue: float, saturation: float) -> Command:
+    """Map a hue/saturation pair to the closest clock color."""
+    if saturation < WHITE_SATURATION_LIMIT:
+        return Command.WHITE
+    saturated = {cmd: hs for cmd, hs in COLOR_HS.items() if cmd is not Command.WHITE}
+    return min(saturated, key=lambda cmd: _hue_distance(hue, saturated[cmd][0]))
+
+
+def brightness_to_level(brightness: int, steps: int) -> int:
+    """Map HA brightness (0-255) to a clock level (1..steps)."""
+    return max(1, min(steps, round(brightness / 255 * steps)))
+
+
+def level_to_brightness(level: int, steps: int) -> int:
+    """Map a clock level (1..steps) to HA brightness (1-255)."""
+    return max(1, round(level / steps * 255))
+```
+
+**Step 4: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/test_protocol.py -q`
+Expected: alle Tests PASS
+
+**Step 5: Commit**
+
+```bash
+git add custom_components/clt_wortuhr/protocol.py tests/test_protocol.py
+git commit -m "Add CLT wire protocol with command table and color mapping"
+```
+
+---
+
+### Task 3: Testskript `tools/clt_probe.py`
+
+Ein eigenständiges Werkzeug für Windows mit eingebetteten Abhängigkeiten (PEP 723). Es nutzt dieselbe
+Befehlstabelle wie die Integration.
+
+**Files:**
+- Create: `tools/clt_probe.py`
+
+**Step 1: Skript schreiben**
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["bleak>=0.22"]
+# ///
+"""Probe tool for CLT word clocks with BLE module.
+
+Examples:
+    uv run tools/clt_probe.py scan
+    uv run tools/clt_probe.py services AA:BB:CC:DD:EE:FF
+    uv run tools/clt_probe.py send AA:BB:CC:DD:EE:FF power
+    uv run tools/clt_probe.py send AA:BB:CC:DD:EE:FF darker --repeat 30 --delay 300
+    uv run tools/clt_probe.py listen AA:BB:CC:DD:EE:FF --seconds 120
+    uv run tools/clt_probe.py repl AA:BB:CC:DD:EE:FF
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib.util
+import sys
+import time
+from pathlib import Path
+from types import ModuleType
+
+from bleak import BleakClient, BleakScanner
+from bleak.backends.characteristic import BleakGATTCharacteristic
+
+PROTOCOL_PATH = (
+    Path(__file__).resolve().parent.parent / "custom_components" / "clt_wortuhr" / "protocol.py"
+)
+
+
+def _load_protocol() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("clt_protocol", PROTOCOL_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load {PROTOCOL_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+P = _load_protocol()
+START = time.monotonic()
+
+
+def log(message: str) -> None:
+    print(f"[{time.monotonic() - START:8.2f}s] {message}", flush=True)
+
+
+def on_notify(_char: BleakGATTCharacteristic, data: bytearray) -> None:
+    text = bytes(data).decode("ascii", errors="replace").replace("\n", "\\n").replace("\r", "\\r")
+    log(f"NOTIFY {bytes(data).hex(' ')} | {text!r}")
+
+
+async def cmd_scan(args: argparse.Namespace) -> None:
+    log(f"Scanning for {args.timeout}s ...")
+    found = await BleakScanner.discover(timeout=args.timeout, return_adv=True)
+    for device, adv in sorted(found.values(), key=lambda item: item[1].rssi, reverse=True):
+        name = adv.local_name or device.name or ""
+        is_clock = name.startswith(P.NAME_PREFIX)
+        if not is_clock and not args.all:
+            continue
+        marker = "CLT" if is_clock else "   "
+        print(f"{marker} {device.address}  rssi={adv.rssi:4d}  name={name!r}")
+        print(f"      service_uuids={adv.service_uuids}")
+        if adv.manufacturer_data:
+            print(f"      manufacturer_data={ {k: v.hex() for k, v in adv.manufacturer_data.items()} }")
+
+
+async def _connect(address: str) -> BleakClient:
+    log(f"Looking for {address} ...")
+    device = await BleakScanner.find_device_by_address(address, timeout=15.0)
+    if device is None:
+        raise SystemExit(f"Device {address} not found")
+    client = BleakClient(device, disconnected_callback=lambda _c: log("DISCONNECTED"))
+    await client.connect()
+    log(f"Connected to {device.name} ({address})")
+    try:
+        await client.start_notify(P.CHAR_UUID, on_notify)
+        log("Notifications enabled")
+    except Exception as err:  # noqa: BLE001 - probe tool, report and go on
+        log(f"Notifications not available: {err}")
+    return client
+
+
+async def _write(client: BleakClient, command: object, repeat: int, delay_ms: int) -> None:
+    for index in range(repeat):
+        await client.write_gatt_char(P.CHAR_UUID, P.encode(command), response=False)
+        log(f"SENT {command.name} ({index + 1}/{repeat})")
+        await asyncio.sleep(delay_ms / 1000)
+
+
+async def cmd_services(args: argparse.Namespace) -> None:
+    client = await _connect(args.address)
+    try:
+        for service in client.services:
+            print(f"Service {service.uuid}  {service.description}")
+            for char in service.characteristics:
+                print(f"  Char {char.uuid}  props={char.properties}  handle={char.handle}")
+    finally:
+        await client.disconnect()
+
+
+async def cmd_send(args: argparse.Namespace) -> None:
+    commands = [P.parse_command(text) for text in args.commands]
+    client = await _connect(args.address)
+    try:
+        for command in commands:
+            await _write(client, command, args.repeat, args.delay)
+        if args.listen:
+            log(f"Listening {args.listen}s for notifications ...")
+            await asyncio.sleep(args.listen)
+    finally:
+        await client.disconnect()
+
+
+async def cmd_listen(args: argparse.Namespace) -> None:
+    client = await _connect(args.address)
+    try:
+        log(f"Listening {args.seconds}s. Use the IR remote now to see if the clock reports anything.")
+        await asyncio.sleep(args.seconds)
+    finally:
+        await client.disconnect()
+
+
+REPL_HELP = """Commands:
+  <name>[*N]     send a command, optionally N times, e.g. power, darker*12
+  delay <ms>     set pause between repeated commands (current: {delay} ms)
+  list           show all command names
+  quit           disconnect and exit"""
+
+
+async def cmd_repl(args: argparse.Namespace) -> None:
+    delay = args.delay
+    client = await _connect(args.address)
+    print(REPL_HELP.format(delay=delay))
+    try:
+        while True:
+            line = (await asyncio.to_thread(input, "> ")).strip()
+            if not line:
+                continue
+            if line in ("quit", "exit"):
+                break
+            if line == "list":
+                print(", ".join(c.name.lower() for c in P.Command))
+                continue
+            if line.startswith("delay "):
+                delay = int(line.split()[1])
+                print(f"delay = {delay} ms")
+                continue
+            name, _, count = line.partition("*")
+            try:
+                command = P.parse_command(name)
+            except ValueError as err:
+                print(err)
+                continue
+            if not client.is_connected:
+                log("Reconnecting ...")
+                await client.connect()
+            await _write(client, command, int(count or 1), delay)
+    finally:
+        await client.disconnect()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    scan = sub.add_parser("scan", help="list nearby CLT clocks")
+    scan.add_argument("--timeout", type=float, default=10.0)
+    scan.add_argument("--all", action="store_true", help="also list non-CLT devices")
+    scan.set_defaults(func=cmd_scan)
+
+    services = sub.add_parser("services", help="dump GATT services and characteristics")
+    services.add_argument("address")
+    services.set_defaults(func=cmd_services)
+
+    send = sub.add_parser("send", help="send one or more commands")
+    send.add_argument("address")
+    send.add_argument("commands", nargs="+", help="command names or numeric codes")
+    send.add_argument("--repeat", type=int, default=1)
+    send.add_argument("--delay", type=int, default=300, help="pause after each command in ms")
+    send.add_argument("--listen", type=float, default=0.0, help="seconds to wait for notifications")
+    send.set_defaults(func=cmd_send)
+
+    listen = sub.add_parser("listen", help="stay connected and print notifications")
+    listen.add_argument("address")
+    listen.add_argument("--seconds", type=float, default=60.0)
+    listen.set_defaults(func=cmd_listen)
+
+    repl = sub.add_parser("repl", help="interactive session")
+    repl.add_argument("address")
+    repl.add_argument("--delay", type=int, default=300)
+    repl.set_defaults(func=cmd_repl)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    asyncio.run(args.func(args))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+**Step 2: Startfähigkeit ohne Uhr prüfen (Windows, Projektverzeichnis)**
+
+Run: `uv run tools/clt_probe.py --help`
+Expected: Hilfetext mit den Unterbefehlen `scan, services, send, listen, repl`
+
+Run: `uv run tools/clt_probe.py scan --timeout 5 --all`
+Expected: Liste der BLE-Geräte in der Nähe (oder leer), kein Traceback.
+
+**Step 3: Commit**
+
+```bash
+git add tools/clt_probe.py
+git commit -m "Add BLE probe tool for CLT clocks"
+```
+
+---
+
+### Task 4: Hardwaretest-Protokoll
+
+**Files:**
+- Create: `docs/hardware-test.md`
+
+**Step 1: Dokument anlegen**
+
+````markdown
+# Hardwaretest CLT-Wortuhr
+
+Werkzeug: `uv run tools/clt_probe.py` unter Windows, im Projektverzeichnis.
+`<MAC>` durch die Adresse aus T1 ersetzen. Die Uhr steht in Sichtweite.
+Die IR-Fernbedienung bereitlegen.
+
+## T1 Scan
+`uv run tools/clt_probe.py scan`
+- Name: ________  MAC: ________  RSSI: ____
+- service_uuids im Advertisement (enthält `0000ffe0-…`?): ________
+
+## T2 GATT-Dienste
+`uv run tools/clt_probe.py services <MAC>`
+- Eigenschaften von `0000ffe1-…` (erwartet: `write-without-response`, `notify`): ________
+
+## T3 Grundfunktion
+`uv run tools/clt_probe.py send <MAC> power --delay 2000` zweimal ausführen.
+- Uhr geht aus und wieder an? ________
+
+## T4 Rückmeldungen
+`uv run tools/clt_probe.py listen <MAC> --seconds 120`, währenddessen Tasten auf der IR-Fernbedienung drücken.
+Danach `send <MAC> red green --listen 10`.
+- Kommen NOTIFY-Zeilen? Inhalt: ________
+
+## T5 Helligkeitsstufen
+`uv run tools/clt_probe.py repl <MAC>`, dann:
+1. `darker*30` → Uhr steht sicher am Minimum
+2. `brighter` einzeln senden und mitzählen, bis sich nichts mehr ändert
+- Anzahl sichtbarer Stufen (inkl. Minimum): ________
+- Verhalten beim weiteren `darker` am Minimum (bleibt / springt): ________
+- Verhalten beim weiteren `brighter` am Maximum (bleibt / springt): ________
+
+## T6 Farbe bei ausgeschalteter Uhr
+`repl`: `power` (Uhr aus), dann `red`.
+- Geht die Uhr dabei an? ________
+
+## T7 Minimale Befehlspause
+`repl`: `darker*30`, `delay <d>`, `brighter*3`. Zählen, ob genau 3 Stufen heller.
+Für d = 300, 150, 100, 50, 20 wiederholen.
+- Kleinste Pause ohne verlorene Befehle: ____ ms → Default = doppelter Wert, mind. 100 ms
+
+## T8 Bedeutung von Region, Mode, Time, Seconds
+Jede Taste einmal per `repl` senden und beobachten.
+- region: ________
+- mode: ________
+- time: ________
+- seconds: ________
+
+## T9 Dauerverbindung
+`uv run tools/clt_probe.py listen <MAC> --seconds 900`
+- Trennt das Modul von sich aus? Nach wie vielen Sekunden? ________
+- Funktioniert die IR-Fernbedienung, solange BLE verbunden ist? ________
+
+## T10 Zustand nach Stromausfall
+Uhr kurz vom Strom trennen.
+- Zustand danach (an/aus, Farbe, Helligkeit, LDR, Sekunden): ________
+
+## Ergebnis → Defaults
+
+| Konstante | Datei | Wert vorher | Wert nachher |
+|---|---|---|---|
+| `DEFAULT_BRIGHTNESS_STEPS` | `const.py` | 10 | |
+| `DEFAULT_COMMAND_DELAY_MS` | `const.py` | 150 | |
+| Farbe schaltet ein | `state.py` `plan_color` | nein | |
+| Notifications auswerten | Design | nein | |
+````
+
+**Step 2: Commit**
+
+```bash
+git add docs/hardware-test.md
+git commit -m "Add hardware test protocol for CLT clocks"
+```
+
+---
+
+### Task 5: CHECKPOINT Hardwaretest
+
+**Stop hier.** Der Nutzer führt `docs/hardware-test.md` an der Uhr aus und trägt die Ergebnisse ein.
+
+Danach:
+1. Ergebnisse gemeinsam durchgehen.
+2. Weicht etwas vom Design ab (Helligkeit springt am Ende um, die Uhr sendet Notifications, Farbe schaltet
+   ein), erst das Design und dann die betroffenen Tasks dieses Plans anpassen.
+3. Die Werte aus der Ergebnistabelle in Task 9 (`const.py`) und ggf. Task 6 übernehmen.
+4. `docs/hardware-test.md` mit den Ergebnissen committen:
+
+```bash
+git add docs/hardware-test.md
+git commit -m "Record hardware test results"
+```
+
+---
+
+# Phase 1: Zustandslogik und BLE-Client
+
+### Task 6: Zustandsmodell `state.py`
+
+Reine Funktionen. Sie legen fest, welche Befehle einen Zielzustand erreichen und wie ein gesendeter Befehl
+den angenommenen Zustand verändert.
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/state.py`
+- Test: `tests/test_state.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for the assumed state model."""
+
+from custom_components.clt_wortuhr.protocol import Command
+from custom_components.clt_wortuhr.state import (
+    ClockState,
+    apply,
+    plan_level,
+    plan_toggle,
+)
+
+
+def test_plan_toggle_only_sends_on_change() -> None:
+    assert plan_toggle(current=True, target=True, command=Command.POWER) == []
+    assert plan_toggle(current=False, target=True, command=Command.POWER) == [Command.POWER]
+
+
+def test_plan_level_goes_to_minimum_first() -> None:
+    assert plan_level(level=3, steps=10) == [Command.DARKER] * 12 + [Command.BRIGHTER] * 2
+
+
+def test_plan_level_minimum() -> None:
+    assert plan_level(level=1, steps=4) == [Command.DARKER] * 6
+
+
+def test_apply_toggles() -> None:
+    state = ClockState(power=True, ldr=False, seconds=False)
+    state = apply(state, Command.POWER, steps=10)
+    state = apply(state, Command.LDR, steps=10)
+    state = apply(state, Command.SECONDS, steps=10)
+    assert (state.power, state.ldr, state.seconds) == (False, True, True)
+
+
+def test_apply_color_and_transition() -> None:
+    state = apply(ClockState(), Command.RAINBOW, steps=10)
+    state = apply(state, Command.MATRIX, steps=10)
+    assert state.color is Command.RAINBOW
+    assert state.transition is Command.MATRIX
+
+
+def test_apply_brightness_is_clamped() -> None:
+    state = ClockState(level=10)
+    assert apply(state, Command.BRIGHTER, steps=10).level == 10
+    assert apply(ClockState(level=1), Command.DARKER, steps=10).level == 1
+    assert apply(ClockState(level=5), Command.DARKER, steps=10).level == 4
+
+
+def test_apply_brightness_unknown_stays_unknown() -> None:
+    assert apply(ClockState(level=None), Command.BRIGHTER, steps=10).level is None
+
+
+def test_apply_ignores_time_keys() -> None:
+    state = ClockState()
+    assert apply(state, Command.HOUR_PLUS, steps=10) == state
+
+
+def test_round_trip_dict() -> None:
+    state = ClockState(power=False, color=Command.PINK, level=3, transition=Command.FADE, ldr=True)
+    assert ClockState.from_dict(state.to_dict()) == state
+
+
+def test_from_dict_ignores_garbage() -> None:
+    state = ClockState.from_dict({"color": "NOPE", "transition": None, "level": "x"})
+    assert state == ClockState()
+```
+
+**Step 2: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/test_state.py -q`
+Expected: FAIL mit `ModuleNotFoundError ... state`
+
+**Step 3: Implementierung**
+
+```python
+"""Assumed state of a CLT clock.
+
+The clock never reports its state. Home Assistant keeps what it believes the
+clock shows and updates it after every command that was sent successfully.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from typing import Any
+
+from .protocol import COLOR_HS, TRANSITION_COMMANDS, Command
+
+COLOR_COMMANDS: frozenset[Command] = frozenset({*COLOR_HS, Command.RAINBOW})
+_TOGGLE_FIELDS: dict[Command, str] = {
+    Command.POWER: "power",
+    Command.LDR: "ldr",
+    Command.SECONDS: "seconds",
+}
+
+
+@dataclass(frozen=True)
+class ClockState:
+    """What Home Assistant assumes the clock currently shows."""
+
+    power: bool = True
+    color: Command = Command.WHITE
+    level: int | None = None
+    transition: Command = Command.NORMAL
+    ldr: bool = False
+    seconds: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for storage."""
+        data = asdict(self)
+        data["color"] = self.color.name
+        data["transition"] = self.transition.name
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ClockState:
+        """Restore from storage, falling back to defaults for invalid values."""
+        default = cls()
+        color = Command.__members__.get(str(data.get("color")), default.color)
+        transition = Command.__members__.get(str(data.get("transition")), default.transition)
+        level = data.get("level")
+        return cls(
+            power=bool(data.get("power", default.power)),
+            color=color if color in COLOR_COMMANDS else default.color,
+            level=level if isinstance(level, int) and level > 0 else None,
+            transition=transition if transition in TRANSITION_COMMANDS else default.transition,
+            ldr=bool(data.get("ldr", default.ldr)),
+            seconds=bool(data.get("seconds", default.seconds)),
+        )
+
+
+def plan_toggle(*, current: bool, target: bool, command: Command) -> list[Command]:
+    """Commands to bring a toggle from current to target."""
+    return [] if current == target else [command]
+
+
+def plan_level(*, level: int, steps: int) -> list[Command]:
+    """Commands to set an absolute brightness level.
+
+    The clock only knows brighter/darker. Going down more often than there are
+    levels puts it at the minimum regardless of where it was.
+    """
+    return [Command.DARKER] * (steps + 2) + [Command.BRIGHTER] * (level - 1)
+
+
+def apply(state: ClockState, command: Command, *, steps: int) -> ClockState:
+    """Return the state after the clock executed command."""
+    if field := _TOGGLE_FIELDS.get(command):
+        return replace(state, **{field: not getattr(state, field)})
+    if command in COLOR_COMMANDS:
+        return replace(state, color=command)
+    if command in TRANSITION_COMMANDS:
+        return replace(state, transition=command)
+    if state.level is not None and command is Command.BRIGHTER:
+        return replace(state, level=min(steps, state.level + 1))
+    if state.level is not None and command is Command.DARKER:
+        return replace(state, level=max(1, state.level - 1))
+    return state
+```
+
+**Step 4: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/test_state.py -q`
+Expected: alle PASS
+
+**Step 5: Commit**
+
+```bash
+git add custom_components/clt_wortuhr/state.py tests/test_state.py
+git commit -m "Add assumed state model and command planning"
+```
+
+---
+
+### Task 7: BLE-Client – Senden, Queue, Retry
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/client.py`
+- Test: `tests/test_client.py`
+
+**Step 1: Failing Tests schreiben**
+
+```python
+"""Tests for the BLE client, using a fake Bleak client."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from bleak.exc import BleakError
+
+from custom_components.clt_wortuhr.client import CltClient, CltConnectionError
+from custom_components.clt_wortuhr.protocol import Command, encode
+
+
+class FakeBleakClient:
+    """Stands in for a connected BleakClient."""
+
+    def __init__(self, fail_writes: int = 0) -> None:
+        self.writes: list[bytes] = []
+        self.is_connected = True
+        self.fail_writes = fail_writes
+
+    async def write_gatt_char(self, uuid: str, data: bytes, response: bool) -> None:
+        if self.fail_writes:
+            self.fail_writes -= 1
+            raise BleakError("write failed")
+        self.writes.append(data)
+
+    async def start_notify(self, uuid, callback) -> None:
+        return None
+
+    async def disconnect(self) -> None:
+        self.is_connected = False
+
+
+class FakeConnector:
+    """Hands out the same fake client and counts connects."""
+
+    def __init__(self, client: FakeBleakClient, gate: asyncio.Event | None = None) -> None:
+        self.client = client
+        self.connects = 0
+        self.gate = gate
+
+    async def __call__(self, device, disconnected_callback):
+        if self.gate is not None:
+            await self.gate.wait()
+        self.connects += 1
+        self.client.is_connected = True
+        return self.client
+
+
+def make_client(connector, device: object | None = "dev", **kwargs) -> CltClient:
+    return CltClient(
+        "BT150095",
+        lambda: device,
+        command_delay=0,
+        keep_connected=False,
+        connector=connector,
+        **kwargs,
+    )
+
+
+async def test_sends_in_order() -> None:
+    fake = FakeBleakClient()
+    sent: list[Command] = []
+    client = make_client(FakeConnector(fake), on_sent=sent.append)
+    await client.start()
+    assert await client.send([Command.POWER, Command.RED]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.POWER), encode(Command.RED)]
+    assert sent == [Command.POWER, Command.RED]
+    assert [name for _, name in client.history] == ["POWER", "RED"]
+
+
+async def test_retries_once_after_write_error() -> None:
+    fake = FakeBleakClient(fail_writes=1)
+    connector = FakeConnector(fake)
+    client = make_client(connector)
+    await client.start()
+    assert await client.send([Command.RED]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.RED)]
+    assert connector.connects == 2
+
+
+async def test_raises_after_second_failure() -> None:
+    client = make_client(FakeConnector(FakeBleakClient(fail_writes=2)))
+    await client.start()
+    with pytest.raises(CltConnectionError):
+        await client.send([Command.RED])
+    await client.stop()
+
+
+async def test_raises_when_device_not_in_range() -> None:
+    client = make_client(FakeConnector(FakeBleakClient()), device=None)
+    await client.start()
+    with pytest.raises(CltConnectionError):
+        await client.send([Command.RED])
+    await client.stop()
+
+
+async def test_newer_job_with_same_key_supersedes_older() -> None:
+    gate = asyncio.Event()
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake, gate))
+    await client.start()
+    first = asyncio.create_task(client.send([Command.DARKER] * 5, key="brightness"))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(client.send([Command.BRIGHTER], key="brightness"))
+    await asyncio.sleep(0)
+    gate.set()
+    assert await first is False
+    assert await second is True
+    await client.stop()
+    assert fake.writes == [encode(Command.BRIGHTER)]
+
+
+async def test_listeners_see_connection_changes() -> None:
+    seen: list[bool] = []
+    client = make_client(FakeConnector(FakeBleakClient()))
+    client.add_listener(seen.append)
+    await client.start()
+    await client.send([Command.RED])
+    await client.stop()
+    assert seen == [True, False]
+```
+
+**Step 2: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/test_client.py -q`
+Expected: FAIL mit `ModuleNotFoundError ... client`
+
+**Step 3: Implementierung**
+
+```python
+"""BLE client for one CLT clock.
+
+Keeps a connection (or connects on demand), serializes all writes through a
+queue with a pause between commands and retries a failed write once after a
+reconnect. Has no Home Assistant dependency so it can be tested on its own.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+import logging
+import time
+
+from bleak import BleakClient
+from bleak.backends.characteristic import BleakGATTCharacteristic
+from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from .protocol import CHAR_UUID, Command, encode
+
+_LOGGER = logging.getLogger(__name__)
+
+BACKOFF_MIN = 2.0
+BACKOFF_MAX = 60.0
+
+type DeviceProvider = Callable[[], BLEDevice | None]
+type Connector = Callable[[BLEDevice, Callable[[BleakClient], None]], Awaitable[BleakClient]]
+
+
+class CltConnectionError(Exception):
+    """Raised when commands could not be delivered to the clock."""
+
+
+@dataclass
+class _Job:
+    commands: list[Command]
+    key: str | None
+    future: asyncio.Future[bool]
+    superseded: bool = field(default=False)
+
+
+class CltClient:
+    """Sends commands to one clock."""
+
+    def __init__(
+        self,
+        name: str,
+        device_provider: DeviceProvider,
+        *,
+        command_delay: float,
+        keep_connected: bool,
+        idle_timeout: float = 30.0,
+        connector: Connector | None = None,
+        on_sent: Callable[[Command], None] | None = None,
+    ) -> None:
+        self._name = name
+        self._device_provider = device_provider
+        self._delay = command_delay
+        self._keep_connected = keep_connected
+        self._idle_timeout = idle_timeout
+        self._connector = connector or self._establish
+        self._on_sent = on_sent
+        self._client: BleakClient | None = None
+        self._jobs: deque[_Job] = deque()
+        self._current: _Job | None = None
+        self._wakeup = asyncio.Event()
+        self._conn_lock = asyncio.Lock()
+        self._worker: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._reconnect_sleeping = False
+        self._idle_handle: asyncio.TimerHandle | None = None
+        self._listeners: list[Callable[[bool], None]] = []
+        self._backoff = BACKOFF_MIN
+        self._stopping = False
+        self.history: deque[tuple[float, str]] = deque(maxlen=20)
+
+    # ------------------------------------------------------------------ public
+
+    @property
+    def connected(self) -> bool:
+        """Return True while a BLE connection is up."""
+        return self._client is not None and self._client.is_connected
+
+    def add_listener(self, listener: Callable[[bool], None]) -> Callable[[], None]:
+        """Call listener(connected) on every connection change."""
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    async def start(self) -> None:
+        """Start the send worker and, if configured, the connection."""
+        self._worker = asyncio.create_task(self._run(), name=f"clt {self._name} worker")
+        if self._keep_connected:
+            self._schedule_reconnect(0)
+
+    async def stop(self) -> None:
+        """Stop all tasks and disconnect."""
+        self._stopping = True
+        self._cancel_idle_timer()
+        tasks = [t for t in (self._worker, self._reconnect_task) if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        while self._jobs:
+            self._resolve_error(self._jobs.popleft(), CltConnectionError("client stopped"))
+        await self._drop_connection()
+
+    def poke(self) -> None:
+        """The clock was seen advertising: reconnect now instead of waiting."""
+        if not self._keep_connected or self._stopping or self.connected:
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            if not self._reconnect_sleeping:
+                return
+            self._reconnect_task.cancel()
+        self._reconnect_task = asyncio.create_task(self._reconnect_loop(0))
+
+    async def send(self, commands: Sequence[Command], *, key: str | None = None) -> bool:
+        """Queue commands and wait until they are sent.
+
+        Returns False if a newer job with the same key replaced this one.
+        Raises CltConnectionError if the clock could not be reached.
+        """
+        if self._stopping:
+            raise CltConnectionError("client stopped")
+        if key is not None:
+            for job in (*self._jobs, self._current):
+                if job is not None and job.key == key:
+                    job.superseded = True
+        job = _Job(list(commands), key, asyncio.get_running_loop().create_future())
+        self._jobs.append(job)
+        self._cancel_idle_timer()
+        self._wakeup.set()
+        return await job.future
+
+    # ---------------------------------------------------------------- worker
+
+    async def _run(self) -> None:
+        while True:
+            await self._wakeup.wait()
+            self._wakeup.clear()
+            while self._jobs:
+                job = self._jobs.popleft()
+                if job.superseded:
+                    self._resolve(job, False)
+                    continue
+                self._current = job
+                try:
+                    self._resolve(job, await self._execute(job))
+                except CltConnectionError as err:
+                    self._resolve_error(job, err)
+                finally:
+                    self._current = None
+            self._arm_idle_timer()
+
+    async def _execute(self, job: _Job) -> bool:
+        index = 0
+        retried = False
+        while index < len(job.commands):
+            if job.superseded:
+                return False
+            command = job.commands[index]
+            try:
+                client = await self._ensure_connected()
+                await client.write_gatt_char(CHAR_UUID, encode(command), response=False)
+            except (BleakError, TimeoutError, CltConnectionError) as err:
+                if retried:
+                    raise CltConnectionError(str(err)) from err
+                retried = True
+                _LOGGER.debug("%s: write failed (%s), reconnecting", self._name, err)
+                await self._drop_connection()
+                continue
+            self.history.append((time.time(), command.name))
+            if self._on_sent is not None:
+                self._on_sent(command)
+            index += 1
+            await asyncio.sleep(self._delay)
+        return True
+
+    @staticmethod
+    def _resolve(job: _Job, result: bool) -> None:
+        if not job.future.done():
+            job.future.set_result(result)
+
+    @staticmethod
+    def _resolve_error(job: _Job, err: Exception) -> None:
+        if not job.future.done():
+            job.future.set_exception(err)
+
+    # ------------------------------------------------------------ connection
+
+    async def _establish(
+        self, device: BLEDevice, disconnected_callback: Callable[[BleakClient], None]
+    ) -> BleakClient:
+        return await establish_connection(
+            BleakClientWithServiceCache,
+            device,
+            self._name,
+            disconnected_callback=disconnected_callback,
+            ble_device_callback=lambda: self._device_provider() or device,
+        )
+
+    async def _ensure_connected(self) -> BleakClient:
+        async with self._conn_lock:
+            if self._client is not None and self._client.is_connected:
+                return self._client
+            device = self._device_provider()
+            if device is None:
+                raise CltConnectionError(f"{self._name} is not in range")
+            try:
+                client = await self._connector(device, self._on_disconnect)
+            except (BleakError, TimeoutError) as err:
+                raise CltConnectionError(str(err)) from err
+            try:
+                await client.start_notify(CHAR_UUID, self._on_notify)
+            except (BleakError, TimeoutError) as err:
+                _LOGGER.debug("%s: notifications unavailable: %s", self._name, err)
+            self._client = client
+            self._backoff = BACKOFF_MIN
+            _LOGGER.info("%s: connected", self._name)
+            self._notify_listeners(True)
+            return client
+
+    async def _drop_connection(self) -> None:
+        client, self._client = self._client, None
+        if client is None:
+            return
+        try:
+            await client.disconnect()
+        except (BleakError, TimeoutError) as err:
+            _LOGGER.debug("%s: disconnect failed: %s", self._name, err)
+        self._notify_listeners(False)
+
+    def _on_disconnect(self, client: BleakClient) -> None:
+        if client is not self._client:
+            return
+        _LOGGER.info("%s: disconnected", self._name)
+        self._client = None
+        self._notify_listeners(False)
+        if self._keep_connected and not self._stopping:
+            self._schedule_reconnect(self._backoff)
+
+    def _schedule_reconnect(self, delay: float) -> None:
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        self._reconnect_task = asyncio.create_task(self._reconnect_loop(delay))
+
+    async def _reconnect_loop(self, delay: float) -> None:
+        while not self._stopping and not self.connected:
+            self._reconnect_sleeping = True
+            try:
+                await asyncio.sleep(delay)
+            finally:
+                self._reconnect_sleeping = False
+            try:
+                await self._ensure_connected()
+            except CltConnectionError as err:
+                self._backoff = min(self._backoff * 2, BACKOFF_MAX)
+                delay = self._backoff
+                _LOGGER.debug("%s: reconnect failed (%s), next try in %ss", self._name, err, delay)
+
+    def _arm_idle_timer(self) -> None:
+        if self._keep_connected or self._stopping:
+            return
+        self._cancel_idle_timer()
+        loop = asyncio.get_running_loop()
+        self._idle_handle = loop.call_later(
+            self._idle_timeout, lambda: asyncio.ensure_future(self._drop_connection())
+        )
+
+    def _cancel_idle_timer(self) -> None:
+        if self._idle_handle is not None:
+            self._idle_handle.cancel()
+            self._idle_handle = None
+
+    def _notify_listeners(self, connected: bool) -> None:
+        for listener in list(self._listeners):
+            listener(connected)
+
+    def _on_notify(self, _char: BleakGATTCharacteristic, data: bytearray) -> None:
+        _LOGGER.debug("%s: notification %s", self._name, bytes(data).hex(" "))
+```
+
+Hinweis zu `test_listeners_see_connection_changes`: `stop()` ruft `_drop_connection()`, das `False`
+meldet. Der Idle-Timer ist bei `idle_timeout=30` noch nicht abgelaufen, `stop()` räumt ihn ab.
+
+**Step 4: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/test_client.py -q`
+Expected: alle PASS
+
+**Step 5: Commit**
+
+```bash
+git add custom_components/clt_wortuhr/client.py tests/test_client.py
+git commit -m "Add BLE client with send queue, retry and supersede"
+```
+
+---
+
+### Task 8: BLE-Client – Dauerverbindung und Reconnect
+
+**Files:**
+- Modify: `tests/test_client.py` (Tests anhängen)
+
+**Step 1: Tests ergänzen**
+
+```python
+async def test_keep_connected_connects_on_start() -> None:
+    connector = FakeConnector(FakeBleakClient())
+    client = CltClient("BT150095", lambda: "dev", command_delay=0, keep_connected=True, connector=connector)
+    await client.start()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert client.connected
+    await client.stop()
+    assert not client.connected
+
+
+async def test_disconnect_triggers_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("custom_components.clt_wortuhr.client.BACKOFF_MIN", 0)
+    fake = FakeBleakClient()
+    captured = {}
+
+    async def connector(device, disconnected_callback):
+        captured["cb"] = disconnected_callback
+        fake.is_connected = True
+        captured["count"] = captured.get("count", 0) + 1
+        return fake
+
+    client = CltClient("BT150095", lambda: "dev", command_delay=0, keep_connected=True, connector=connector)
+    client._backoff = 0
+    await client.start()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    fake.is_connected = False
+    captured["cb"](fake)
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert captured["count"] == 2
+    assert client.connected
+    await client.stop()
+
+
+async def test_poke_skips_backoff_sleep() -> None:
+    attempts = {"n": 0}
+    fake = FakeBleakClient()
+
+    async def connector(device, disconnected_callback):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise BleakError("not there")
+        return fake
+
+    client = CltClient("BT150095", lambda: "dev", command_delay=0, keep_connected=True, connector=connector)
+    await client.start()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not client.connected  # first attempt failed, loop sleeps BACKOFF
+    client.poke()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert client.connected
+    await client.stop()
+```
+
+**Step 2: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/test_client.py -q`
+Expected: alle PASS. Schlägt einer fehl, liegt der Fehler in `client.py` (Reconnect-Logik), nicht im Test:
+mit `superpowers:systematic-debugging` vorgehen.
+
+**Step 3: Commit**
+
+```bash
+git add tests/test_client.py custom_components/clt_wortuhr/client.py
+git commit -m "Cover reconnect and advertisement poke in client tests"
+```
+
+---
+
+# Phase 2: Home-Assistant-Integration
+
+### Task 9: Manifest, Konstanten, Übersetzungen
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/manifest.json`
+- Create: `custom_components/clt_wortuhr/const.py`
+- Create: `custom_components/clt_wortuhr/translations/en.json`
+- Create: `custom_components/clt_wortuhr/translations/de.json`
+
+**Step 1: `manifest.json`**
+
+```json
+{
+  "domain": "clt_wortuhr",
+  "name": "CLT Wortuhr",
+  "after_dependencies": ["frontend", "http"],
+  "bluetooth": [{ "local_name": "BT15*", "connectable": true }],
+  "codeowners": ["@Basti-Fantasti"],
+  "config_flow": true,
+  "dependencies": ["bluetooth_adapters"],
+  "documentation": "https://github.com/Basti-Fantasti/ha-wortuhr",
+  "integration_type": "device",
+  "iot_class": "assumed_state",
+  "issue_tracker": "https://github.com/Basti-Fantasti/ha-wortuhr/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
+```
+
+`bleak` und `bleak-retry-connector` liefert Home Assistant selbst mit, deshalb bleibt `requirements` leer.
+
+**Step 2: `const.py`** (Werte aus dem Hardwaretest übernehmen)
+
+```python
+"""Constants for the CLT word clock integration."""
+
+from typing import Final
+
+DOMAIN: Final = "clt_wortuhr"
+MANUFACTURER: Final = "leuchtbildshop.de"
+MODEL: Final = "CLT Wortuhr (BT15)"
+
+CONF_BRIGHTNESS_STEPS: Final = "brightness_steps"
+CONF_COMMAND_DELAY_MS: Final = "command_delay_ms"
+CONF_KEEP_CONNECTED: Final = "keep_connected"
+CONF_INITIAL_POWER: Final = "initial_power"
+CONF_INITIAL_LDR: Final = "initial_ldr"
+CONF_INITIAL_SECONDS: Final = "initial_seconds"
+
+DEFAULT_BRIGHTNESS_STEPS: Final = 10
+DEFAULT_COMMAND_DELAY_MS: Final = 150
+DEFAULT_KEEP_CONNECTED: Final = True
+
+IDENTIFY_TOGGLES: Final = 4
+IDENTIFY_DELAY: Final = 1.0
+
+EFFECT_RAINBOW: Final = "rainbow"
+
+FRONTEND_FILE: Final = "clt-wortuhr-cards.js"
+FRONTEND_URL: Final = f"/{DOMAIN}/{FRONTEND_FILE}"
+
+SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
+```
+
+**Step 3: `translations/en.json`**
+
+```json
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Select clock",
+        "data": { "address": "Clock" }
+      },
+      "bluetooth_confirm": {
+        "title": "CLT word clock {name}",
+        "description": "Address: {address}\nSignal: {rssi} dBm",
+        "menu_options": {
+          "identify": "Identify (clock switches off and on twice)",
+          "initial_state": "Continue"
+        }
+      },
+      "identify": {
+        "title": "Identify",
+        "description": "The clock should have switched off and on twice. Submit to return."
+      },
+      "initial_state": {
+        "title": "Current state",
+        "description": "The clock cannot report its state. Tell Home Assistant what it shows right now.",
+        "data": {
+          "initial_power": "Clock is on",
+          "initial_ldr": "Light sensor is active",
+          "initial_seconds": "Seconds are shown"
+        }
+      }
+    },
+    "error": { "cannot_connect": "Could not connect to the clock." },
+    "abort": {
+      "already_configured": "This clock is already set up.",
+      "no_devices_found": "No CLT clock found. Check that it is powered and within Bluetooth range, then try again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "brightness_steps": "Brightness steps",
+          "command_delay_ms": "Pause between commands (ms)",
+          "keep_connected": "Keep connection open"
+        },
+        "data_description": {
+          "brightness_steps": "Number of brightness levels of the clock, including the lowest.",
+          "keep_connected": "Off: connect only when sending, disconnect after 30 seconds."
+        }
+      }
+    }
+  },
+  "entity": {
+    "light": {
+      "clock": {
+        "state_attributes": { "effect": { "state": { "rainbow": "Rainbow", "off": "Off" } } }
+      }
+    },
+    "select": {
+      "transition": {
+        "name": "Transition",
+        "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+      }
+    },
+    "switch": {
+      "ldr": { "name": "Light sensor" },
+      "seconds": { "name": "Seconds" }
+    },
+    "button": {
+      "time": { "name": "Time" },
+      "region": { "name": "Region" },
+      "mode": { "name": "Mode" },
+      "hour_plus": { "name": "Hour up" },
+      "hour_minus": { "name": "Hour down" },
+      "minute_plus": { "name": "Minute up" },
+      "minute_minus": { "name": "Minute down" },
+      "brighter": { "name": "Brighter" },
+      "darker": { "name": "Darker" },
+      "raw_power": { "name": "Raw power toggle" },
+      "raw_red": { "name": "Raw red" },
+      "raw_green": { "name": "Raw green" },
+      "raw_dark_blue": { "name": "Raw dark blue" },
+      "raw_pink": { "name": "Raw pink" },
+      "raw_white": { "name": "Raw white" },
+      "raw_light_blue": { "name": "Raw light blue" },
+      "raw_yellow": { "name": "Raw yellow" },
+      "raw_rainbow": { "name": "Raw rainbow" },
+      "raw_normal": { "name": "Raw normal" },
+      "raw_fade": { "name": "Raw fade" },
+      "raw_matrix": { "name": "Raw matrix" },
+      "raw_slide": { "name": "Raw slide" },
+      "raw_ldr": { "name": "Raw light sensor toggle" },
+      "raw_seconds": { "name": "Raw seconds toggle" }
+    }
+  },
+  "exceptions": {
+    "send_failed": { "message": "Could not send to {name}: {error}" },
+    "unknown_device": { "message": "Device {device_id} is not a set-up CLT clock." }
+  },
+  "services": {
+    "set_assumed_state": {
+      "name": "Set assumed state",
+      "description": "Correct what Home Assistant believes the clock shows. Sends nothing to the clock.",
+      "fields": {
+        "device_id": { "name": "Clock", "description": "The clock to correct." },
+        "power": { "name": "On", "description": "Clock is on." },
+        "color": { "name": "Color", "description": "Current color." },
+        "brightness_level": { "name": "Brightness level", "description": "Current level, 1 is the lowest." },
+        "transition": { "name": "Transition", "description": "Current transition." },
+        "ldr": { "name": "Light sensor", "description": "Light sensor is active." },
+        "seconds": { "name": "Seconds", "description": "Seconds are shown." }
+      }
+    }
+  }
+}
+```
+
+**Step 4: `translations/de.json`**
+
+```json
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Uhr auswählen",
+        "data": { "address": "Uhr" }
+      },
+      "bluetooth_confirm": {
+        "title": "CLT-Wortuhr {name}",
+        "description": "Adresse: {address}\nSignal: {rssi} dBm",
+        "menu_options": {
+          "identify": "Identifizieren (Uhr schaltet zweimal aus und ein)",
+          "initial_state": "Weiter"
+        }
+      },
+      "identify": {
+        "title": "Identifizieren",
+        "description": "Die Uhr sollte zweimal aus- und wieder eingeschaltet haben. Absenden, um zurückzukehren."
+      },
+      "initial_state": {
+        "title": "Aktueller Zustand",
+        "description": "Die Uhr kann ihren Zustand nicht melden. Gib an, was sie gerade zeigt.",
+        "data": {
+          "initial_power": "Uhr ist an",
+          "initial_ldr": "Lichtsensor ist aktiv",
+          "initial_seconds": "Sekunden werden angezeigt"
+        }
+      }
+    },
+    "error": { "cannot_connect": "Keine Verbindung zur Uhr." },
+    "abort": {
+      "already_configured": "Diese Uhr ist bereits eingerichtet.",
+      "no_devices_found": "Keine CLT-Uhr gefunden. Ist sie eingeschaltet und in Bluetooth-Reichweite? Dann erneut versuchen."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "brightness_steps": "Helligkeitsstufen",
+          "command_delay_ms": "Pause zwischen Befehlen (ms)",
+          "keep_connected": "Verbindung halten"
+        },
+        "data_description": {
+          "brightness_steps": "Anzahl der Helligkeitsstufen der Uhr, die niedrigste mitgezählt.",
+          "keep_connected": "Aus: nur zum Senden verbinden, nach 30 Sekunden trennen."
+        }
+      }
+    }
+  },
+  "entity": {
+    "light": {
+      "clock": {
+        "state_attributes": { "effect": { "state": { "rainbow": "Regenbogen", "off": "Aus" } } }
+      }
+    },
+    "select": {
+      "transition": {
+        "name": "Übergang",
+        "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+      }
+    },
+    "switch": {
+      "ldr": { "name": "Lichtsensor" },
+      "seconds": { "name": "Sekunden" }
+    },
+    "button": {
+      "time": { "name": "Zeit" },
+      "region": { "name": "Region" },
+      "mode": { "name": "Mode" },
+      "hour_plus": { "name": "Stunde vor" },
+      "hour_minus": { "name": "Stunde zurück" },
+      "minute_plus": { "name": "Minute vor" },
+      "minute_minus": { "name": "Minute zurück" },
+      "brighter": { "name": "Heller" },
+      "darker": { "name": "Dunkler" },
+      "raw_power": { "name": "Roh: Ein/Aus" },
+      "raw_red": { "name": "Roh: Rot" },
+      "raw_green": { "name": "Roh: Grün" },
+      "raw_dark_blue": { "name": "Roh: Dunkelblau" },
+      "raw_pink": { "name": "Roh: Pink" },
+      "raw_white": { "name": "Roh: Weiß" },
+      "raw_light_blue": { "name": "Roh: Hellblau" },
+      "raw_yellow": { "name": "Roh: Gelb" },
+      "raw_rainbow": { "name": "Roh: Regenbogen" },
+      "raw_normal": { "name": "Roh: Normal" },
+      "raw_fade": { "name": "Roh: Fade" },
+      "raw_matrix": { "name": "Roh: Matrix" },
+      "raw_slide": { "name": "Roh: Slide" },
+      "raw_ldr": { "name": "Roh: Lichtsensor umschalten" },
+      "raw_seconds": { "name": "Roh: Sekunden umschalten" }
+    }
+  },
+  "exceptions": {
+    "send_failed": { "message": "Senden an {name} fehlgeschlagen: {error}" },
+    "unknown_device": { "message": "Gerät {device_id} ist keine eingerichtete CLT-Uhr." }
+  },
+  "services": {
+    "set_assumed_state": {
+      "name": "Angenommenen Zustand setzen",
+      "description": "Korrigiert, was Home Assistant über die Uhr annimmt. Sendet nichts an die Uhr.",
+      "fields": {
+        "device_id": { "name": "Uhr", "description": "Die zu korrigierende Uhr." },
+        "power": { "name": "An", "description": "Uhr ist an." },
+        "color": { "name": "Farbe", "description": "Aktuelle Farbe." },
+        "brightness_level": { "name": "Helligkeitsstufe", "description": "Aktuelle Stufe, 1 ist die niedrigste." },
+        "transition": { "name": "Übergang", "description": "Aktueller Übergang." },
+        "ldr": { "name": "Lichtsensor", "description": "Lichtsensor ist aktiv." },
+        "seconds": { "name": "Sekunden", "description": "Sekunden werden angezeigt." }
+      }
+    }
+  }
+}
+```
+
+**Step 5: JSON prüfen**
+
+Run: `wsl -e bash -lc "cd /mnt/d/git_local/ha-wortuhr && for f in custom_components/clt_wortuhr/manifest.json custom_components/clt_wortuhr/translations/*.json; do python3 -m json.tool \$f > /dev/null && echo ok \$f; done"`
+Expected: dreimal `ok`
+
+**Step 6: Commit**
+
+```bash
+git add custom_components/clt_wortuhr/manifest.json custom_components/clt_wortuhr/const.py custom_components/clt_wortuhr/translations
+git commit -m "Add manifest, constants and translations"
+```
+
+---
+
+### Task 10: HA-Testfixtures
+
+**Files:**
+- Create: `tests/ha/__init__.py` (leer)
+- Create: `tests/ha/conftest.py`
+
+**Step 1: Prüfen, welche Bluetooth-Fixtures verfügbar sind**
+
+Run: `.\tools\run-tests.ps1 --fixtures -q 2>&1 | Select-String "bluetooth"`
+Expected: `enable_bluetooth` und `mock_bluetooth_adapters` erscheinen. Heißen sie anders, die Namen in
+`tests/ha/conftest.py` unten anpassen.
+
+**Step 2: `tests/ha/conftest.py`**
+
+```python
+"""Fixtures for Home Assistant level tests."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Generator, Sequence
+from unittest.mock import patch
+
+from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
+import pytest
+
+from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.const import (
+    CONF_INITIAL_LDR,
+    CONF_INITIAL_POWER,
+    CONF_INITIAL_SECONDS,
+    DOMAIN,
+)
+from custom_components.clt_wortuhr.protocol import Command
+
+ADDRESS = "AA:BB:CC:DD:EE:01"
+NAME = "BT150095"
+
+
+def make_service_info(address: str = ADDRESS, name: str = NAME) -> BluetoothServiceInfoBleak:
+    """Build a discovery record as the bluetooth integration would."""
+    try:
+        device = BLEDevice(address=address, name=name, details=None)
+    except TypeError:  # bleak < 1.0 still requires rssi
+        device = BLEDevice(address, name, None, -60)
+    advertisement = AdvertisementData(
+        local_name=name,
+        manufacturer_data={},
+        service_data={},
+        service_uuids=[],
+        tx_power=None,
+        rssi=-60,
+        platform_data=(),
+    )
+    return BluetoothServiceInfoBleak(
+        name=name,
+        address=address,
+        rssi=-60,
+        manufacturer_data={},
+        service_data={},
+        service_uuids=[],
+        source="local",
+        device=device,
+        advertisement=advertisement,
+        connectable=True,
+        time=0,
+        tx_power=None,
+    )
+
+
+class FakeClient:
+    """Replaces CltClient in HA tests and records sent commands."""
+
+    def __init__(self, name, device_provider, *, on_sent: Callable[[Command], None], **_: object) -> None:
+        self.sent: list[Command] = []
+        self.on_sent = on_sent
+        self.connected = True
+        self.history: deque[tuple[float, str]] = deque(maxlen=20)
+        self._listeners: list[Callable[[bool], None]] = []
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def poke(self) -> None:
+        return None
+
+    def add_listener(self, listener: Callable[[bool], None]) -> Callable[[], None]:
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    def set_connected(self, connected: bool) -> None:
+        self.connected = connected
+        for listener in list(self._listeners):
+            listener(connected)
+
+    async def send(self, commands: Sequence[Command], *, key: str | None = None) -> bool:
+        for command in commands:
+            self.sent.append(command)
+            self.on_sent(command)
+        return True
+
+
+@pytest.fixture(autouse=True)
+def _bluetooth(enable_bluetooth: None) -> None:
+    """Run every HA test with a mocked bluetooth stack."""
+    return
+
+
+@pytest.fixture
+def fake_clients() -> Generator[list[FakeClient]]:
+    """Patch the coordinator to use FakeClient, return the created instances."""
+    created: list[FakeClient] = []
+
+    def factory(*args, **kwargs) -> FakeClient:
+        client = FakeClient(*args, **kwargs)
+        created.append(client)
+        return client
+
+    with patch("custom_components.clt_wortuhr.coordinator.CltClient", side_effect=factory):
+        yield created
+
+
+@pytest.fixture
+async def setup_entry(hass: HomeAssistant, fake_clients: list[FakeClient]) -> MockConfigEntry:
+    """Set up one clock that is assumed on, LDR off, seconds off."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=ADDRESS,
+        title=NAME,
+        data={
+            "address": ADDRESS,
+            CONF_INITIAL_POWER: True,
+            CONF_INITIAL_LDR: False,
+            CONF_INITIAL_SECONDS: False,
+        },
+    )
+    entry.add_to_hass(hass)
+    with patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
+def entity_id_for(hass: HomeAssistant, platform: str, key: str) -> str:
+    """Look up an entity id by its unique id suffix."""
+    from homeassistant.helpers import entity_registry as er
+
+    entity_id = er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{ADDRESS}_{key}")
+    assert entity_id is not None, f"{platform} {key} not registered"
+    return entity_id
+```
+
+**Step 3: Commit** (zusammen mit Task 11, da die Fixtures ohne Coordinator nicht laufen)
+
+---
+
+### Task 11: Coordinator und Integrations-Setup
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/coordinator.py`
+- Create: `custom_components/clt_wortuhr/entity.py`
+- Modify: `custom_components/clt_wortuhr/__init__.py`
+- Test: `tests/ha/test_init.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for setup, unload and state persistence."""
+
+from unittest.mock import patch
+
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.const import DOMAIN
+from custom_components.clt_wortuhr.protocol import Command
+
+from .conftest import ADDRESS, NAME, FakeClient
+
+
+async def test_setup_and_unload(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    assert setup_entry.state is ConfigEntryState.LOADED
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    assert setup_entry.state is ConfigEntryState.NOT_LOADED
+
+
+async def test_initial_state_from_entry_data(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    state = setup_entry.runtime_data.state
+    assert state.power is True
+    assert state.ldr is False
+
+
+async def test_sent_commands_update_state(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device = setup_entry.runtime_data
+    await device.async_send([Command.POWER, Command.LDR])
+    assert device.state.power is False
+    assert device.state.ldr is True
+
+
+async def test_not_ready_without_adapter(hass: HomeAssistant, fake_clients: list[FakeClient]) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, title=NAME, data={"address": ADDRESS})
+    entry.add_to_hass(hass)
+    with patch("homeassistant.components.bluetooth.async_scanner_count", return_value=0):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+```
+
+**Step 2: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_init.py -q`
+Expected: FAIL (`coordinator` fehlt bzw. `async_setup_entry` nicht definiert)
+
+**Step 3: `coordinator.py`**
+
+```python
+"""Runtime object for one CLT clock: client, assumed state, persistence."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+import logging
+from typing import Any
+
+from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_ADDRESS
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
+
+from .client import CltClient, CltConnectionError
+from .const import (
+    CONF_BRIGHTNESS_STEPS,
+    CONF_COMMAND_DELAY_MS,
+    CONF_INITIAL_LDR,
+    CONF_INITIAL_POWER,
+    CONF_INITIAL_SECONDS,
+    CONF_KEEP_CONNECTED,
+    DEFAULT_BRIGHTNESS_STEPS,
+    DEFAULT_COMMAND_DELAY_MS,
+    DEFAULT_KEEP_CONNECTED,
+    DOMAIN,
+)
+from .protocol import Command
+from .state import ClockState, apply, plan_level
+
+_LOGGER = logging.getLogger(__name__)
+
+STORAGE_VERSION = 1
+SAVE_DELAY = 5
+
+
+class CltDevice:
+    """Everything Home Assistant knows about one clock."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.address: str = entry.data[CONF_ADDRESS]
+        self.name: str = entry.title
+        self.steps: int = entry.options.get(CONF_BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_STEPS)
+        self.keep_connected: bool = entry.options.get(CONF_KEEP_CONNECTED, DEFAULT_KEEP_CONNECTED)
+        self.rssi: int | None = None
+        self.state = ClockState(
+            power=entry.data.get(CONF_INITIAL_POWER, True),
+            ldr=entry.data.get(CONF_INITIAL_LDR, False),
+            seconds=entry.data.get(CONF_INITIAL_SECONDS, False),
+        )
+        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        self._listeners: list[Callable[[], None]] = []
+        self.client = CltClient(
+            self.name,
+            self._ble_device,
+            command_delay=entry.options.get(CONF_COMMAND_DELAY_MS, DEFAULT_COMMAND_DELAY_MS) / 1000,
+            keep_connected=self.keep_connected,
+            on_sent=self._on_sent,
+        )
+
+    # ------------------------------------------------------------- lifecycle
+
+    async def async_start(self) -> None:
+        """Restore state, start the client and watch advertisements."""
+        if (stored := await self._store.async_load()) is not None:
+            self.state = ClockState.from_dict(stored)
+        self.client.add_listener(lambda _connected: self._notify())
+        await self.client.start()
+        self.entry.async_on_unload(
+            bluetooth.async_register_callback(
+                self.hass,
+                self._on_advertisement,
+                bluetooth.BluetoothCallbackMatcher(address=self.address, connectable=True),
+                bluetooth.BluetoothScanningMode.ACTIVE,
+            )
+        )
+
+    async def async_stop(self) -> None:
+        """Stop the client and flush the state to disk."""
+        await self.client.stop()
+        await self._store.async_save(self.state.to_dict())
+
+    # ---------------------------------------------------------------- public
+
+    @property
+    def available(self) -> bool:
+        """Connected, or (on-demand mode) recently seen advertising."""
+        if self.keep_connected:
+            return self.client.connected
+        return bluetooth.async_address_present(self.hass, self.address, connectable=True)
+
+    @callback
+    def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call listener on every state or availability change."""
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    async def async_send(self, commands: Sequence[Command], *, key: str | None = None) -> bool:
+        """Send commands; raise HomeAssistantError if the clock is unreachable."""
+        if not commands:
+            return True
+        try:
+            return await self.client.send(commands, key=key)
+        except CltConnectionError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="send_failed",
+                translation_placeholders={"name": self.name, "error": str(err)},
+            ) from err
+
+    async def async_set_level(self, level: int) -> None:
+        """Set an absolute brightness level."""
+        self._set_state(replace(self.state, level=None))
+        if await self.async_send(plan_level(level=level, steps=self.steps), key="brightness"):
+            self._set_state(replace(self.state, level=level))
+
+    @callback
+    def set_assumed(self, **changes: Any) -> None:
+        """Overwrite parts of the assumed state without sending anything."""
+        self._set_state(replace(self.state, **changes))
+
+    # -------------------------------------------------------------- internal
+
+    def _ble_device(self):
+        return bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
+
+    @callback
+    def _on_advertisement(
+        self, service_info: bluetooth.BluetoothServiceInfoBleak, _change: bluetooth.BluetoothChange
+    ) -> None:
+        self.rssi = service_info.rssi
+        self.client.poke()
+
+    @callback
+    def _on_sent(self, command: Command) -> None:
+        self._set_state(apply(self.state, command, steps=self.steps))
+
+    @callback
+    def _set_state(self, state: ClockState) -> None:
+        self.state = state
+        self._store.async_delay_save(self.state.to_dict, SAVE_DELAY)
+        self._notify()
+
+    @callback
+    def _notify(self) -> None:
+        for listener in list(self._listeners):
+            listener()
+```
+
+**Step 4: `entity.py`**
+
+```python
+"""Base entity for CLT clock entities."""
+
+from __future__ import annotations
+
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
+from homeassistant.helpers.entity import Entity
+
+from .const import DOMAIN, MANUFACTURER, MODEL
+from .coordinator import CltDevice
+
+
+class CltEntity(Entity):
+    """Common wiring: device info, availability, state updates."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(self, device: CltDevice, key: str) -> None:
+        self._device = device
+        self._attr_unique_id = f"{device.address}_{key}"
+        self._attr_translation_key = key
+        self._attr_device_info = DeviceInfo(
+            connections={(CONNECTION_BLUETOOTH, device.address)},
+            identifiers={(DOMAIN, device.address)},
+            name=device.name,
+            manufacturer=MANUFACTURER,
+            model=MODEL,
+        )
+
+    @property
+    def available(self) -> bool:
+        return self._device.available
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self._device.add_listener(self.async_write_ha_state))
+```
+
+**Step 5: `__init__.py`**
+
+```python
+"""CLT word clock integration."""
+
+from __future__ import annotations
+
+from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.typing import ConfigType
+
+from .const import DOMAIN
+from .coordinator import CltDevice
+
+PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.LIGHT, Platform.SELECT, Platform.SWITCH]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+type CltConfigEntry = ConfigEntry[CltDevice]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up services and frontend once for all clocks."""
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: CltConfigEntry) -> bool:
+    """Set up one clock."""
+    if bluetooth.async_scanner_count(hass, connectable=True) == 0:
+        raise ConfigEntryNotReady("No connectable Bluetooth adapter available")
+    device = CltDevice(hass, entry)
+    await device.async_start()
+    entry.runtime_data = device
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_async_reload))
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: CltConfigEntry) -> bool:
+    """Unload one clock."""
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        await entry.runtime_data.async_stop()
+    return unloaded
+
+
+async def _async_reload(hass: HomeAssistant, entry: CltConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+```
+
+Damit der Setup-Test durchläuft, braucht es leere Plattformmodule. Lege `button.py`, `light.py`,
+`select.py`, `switch.py` jeweils mit diesem Inhalt an (die Tasks 12–14 füllen sie):
+
+```python
+"""Placeholder, filled in a later task."""
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+
+async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
+    return None
+```
+
+Hinweis: `AddConfigEntryEntitiesCallback` gibt es seit HA 2025.2. Meldet der Import einen Fehler,
+`AddEntitiesCallback` verwenden und `hacs.json` → `homeassistant` entsprechend setzen.
+
+**Step 6: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_init.py -q`
+Expected: alle PASS
+
+**Step 7: Commit**
+
+```bash
+git add custom_components/clt_wortuhr tests/ha
+git commit -m "Add coordinator, base entity and integration setup"
+```
+
+---
+
+### Task 12: Light-Entität
+
+**Files:**
+- Modify: `custom_components/clt_wortuhr/light.py`
+- Test: `tests/ha/test_light.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for the light entity."""
+
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_EFFECT,
+    ATTR_HS_COLOR,
+    DOMAIN as LIGHT_DOMAIN,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+)
+from homeassistant.const import ATTR_ENTITY_ID, STATE_OFF, STATE_ON
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.protocol import Command
+
+from .conftest import FakeClient, entity_id_for
+
+
+async def _call(hass: HomeAssistant, service: str, **data) -> None:
+    entity_id = entity_id_for(hass, LIGHT_DOMAIN, "clock")
+    await hass.services.async_call(LIGHT_DOMAIN, service, {ATTR_ENTITY_ID: entity_id, **data}, blocking=True)
+
+
+async def test_turn_on_when_assumed_on_sends_nothing(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    await _call(hass, SERVICE_TURN_ON)
+    assert fake_clients[0].sent == []
+
+
+async def test_turn_off_sends_power(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    await _call(hass, SERVICE_TURN_OFF)
+    assert fake_clients[0].sent == [Command.POWER]
+    assert hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock")).state == STATE_OFF
+
+
+async def test_turn_on_with_color_from_off(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    await _call(hass, SERVICE_TURN_OFF)
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_HS_COLOR: (3, 90)})
+    assert fake_clients[0].sent == [Command.POWER, Command.POWER, Command.RED]
+    state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
+    assert state.state == STATE_ON
+    assert state.attributes[ATTR_HS_COLOR] == (0.0, 100.0)
+    assert state.attributes["clock_color"] == "red"
+
+
+async def test_rainbow_effect(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_EFFECT: "rainbow"})
+    assert fake_clients[0].sent == [Command.RAINBOW]
+    assert hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock")).attributes[ATTR_EFFECT] == "rainbow"
+
+
+async def test_brightness_goes_through_minimum(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_BRIGHTNESS: 128})
+    assert fake_clients[0].sent == [Command.DARKER] * 12 + [Command.BRIGHTER] * 4
+    state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
+    assert state.attributes[ATTR_BRIGHTNESS] == 128
+    assert state.attributes["brightness_level"] == 5
+    assert state.attributes["brightness_steps"] == 10
+
+
+async def test_assumed_state_flag(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
+    assert state.attributes["assumed_state"] is True
+
+
+async def test_unavailable_when_disconnected(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    fake_clients[0].set_connected(False)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock")).state == "unavailable"
+```
+
+**Step 2: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_light.py -q`
+Expected: FAIL mit `AssertionError: light clock not registered`
+
+**Step 3: Implementierung `light.py`**
+
+```python
+"""Light entity: power, color, rainbow effect and brightness."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_EFFECT,
+    ATTR_HS_COLOR,
+    EFFECT_OFF,
+    ColorMode,
+    LightEntity,
+    LightEntityFeature,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from . import CltConfigEntry
+from .const import EFFECT_RAINBOW
+from .entity import CltEntity
+from .protocol import COLOR_HS, Command, brightness_to_level, level_to_brightness, nearest_color
+from .state import plan_toggle
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: CltConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
+) -> None:
+    async_add_entities([CltLight(entry.runtime_data, "clock")])
+
+
+class CltLight(CltEntity, LightEntity):
+    """The clock as a light with assumed state."""
+
+    _attr_name = None
+    _attr_assumed_state = True
+    _attr_color_mode = ColorMode.HS
+    _attr_supported_color_modes = {ColorMode.HS}
+    _attr_supported_features = LightEntityFeature.EFFECT
+    _attr_effect_list = [EFFECT_RAINBOW]
+
+    @property
+    def is_on(self) -> bool:
+        return self._device.state.power
+
+    @property
+    def hs_color(self) -> tuple[float, float]:
+        return COLOR_HS.get(self._device.state.color, (0.0, 0.0))
+
+    @property
+    def effect(self) -> str:
+        return EFFECT_RAINBOW if self._device.state.color is Command.RAINBOW else EFFECT_OFF
+
+    @property
+    def brightness(self) -> int | None:
+        level = self._device.state.level
+        return None if level is None else level_to_brightness(level, self._device.steps)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        state = self._device.state
+        return {
+            "clock_color": state.color.name.lower(),
+            "brightness_level": state.level,
+            "brightness_steps": self._device.steps,
+        }
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        state = self._device.state
+        commands = plan_toggle(current=state.power, target=True, command=Command.POWER)
+        effect = kwargs.get(ATTR_EFFECT)
+        if effect == EFFECT_RAINBOW:
+            commands.append(Command.RAINBOW)
+        elif ATTR_HS_COLOR in kwargs:
+            commands.append(nearest_color(*kwargs[ATTR_HS_COLOR]))
+        elif effect == EFFECT_OFF and state.color is Command.RAINBOW:
+            commands.append(Command.WHITE)
+        await self._device.async_send(commands)
+        if ATTR_BRIGHTNESS in kwargs:
+            level = brightness_to_level(kwargs[ATTR_BRIGHTNESS], self._device.steps)
+            await self._device.async_set_level(level)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        state = self._device.state
+        await self._device.async_send(plan_toggle(current=state.power, target=False, command=Command.POWER))
+```
+
+`hs_color` gibt bei Regenbogen Weiß zurück. Die Karte erkennt den Regenbogen am Attribut `effect`.
+
+**Step 4: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_light.py -q`
+Expected: alle PASS
+
+**Step 5: Commit**
+
+```bash
+git add custom_components/clt_wortuhr/light.py tests/ha/test_light.py
+git commit -m "Add light entity with assumed state, colors and brightness"
+```
+
+---
+
+### Task 13: Select und Switches
+
+**Files:**
+- Modify: `custom_components/clt_wortuhr/select.py`
+- Modify: `custom_components/clt_wortuhr/switch.py`
+- Test: `tests/ha/test_select_switch.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for transition select and toggle switches."""
+
+from homeassistant.components.select import ATTR_OPTION, DOMAIN as SELECT_DOMAIN, SERVICE_SELECT_OPTION
+from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
+from homeassistant.const import ATTR_ENTITY_ID, SERVICE_TURN_OFF, SERVICE_TURN_ON
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.protocol import Command
+
+from .conftest import FakeClient, entity_id_for
+
+
+async def test_select_transition(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "transition")
+    assert hass.states.get(entity_id).state == "normal"
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "matrix"}, blocking=True
+    )
+    assert fake_clients[0].sent == [Command.MATRIX]
+    assert hass.states.get(entity_id).state == "matrix"
+
+
+async def test_ldr_switch_only_toggles_on_change(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, SWITCH_DOMAIN, "ldr")
+    await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[0].sent == []
+    await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[0].sent == [Command.LDR]
+    assert hass.states.get(entity_id).state == "on"
+
+
+async def test_seconds_switch(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, SWITCH_DOMAIN, "seconds")
+    await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[0].sent == [Command.SECONDS]
+```
+
+**Step 2: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_select_switch.py -q`
+Expected: FAIL (`select transition not registered`)
+
+**Step 3: `select.py`**
+
+```python
+"""Select entity for the word transition animation."""
+
+from __future__ import annotations
+
+from homeassistant.components.select import SelectEntity
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from . import CltConfigEntry
+from .entity import CltEntity
+from .protocol import TRANSITION_COMMANDS, Command
+
+OPTIONS: dict[str, Command] = {command.name.lower(): command for command in TRANSITION_COMMANDS}
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: CltConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
+) -> None:
+    async_add_entities([CltTransitionSelect(entry.runtime_data, "transition")])
+
+
+class CltTransitionSelect(CltEntity, SelectEntity):
+    """Normal / Fade / Matrix / Slide."""
+
+    _attr_assumed_state = True
+    _attr_options = list(OPTIONS)
+
+    @property
+    def current_option(self) -> str:
+        return self._device.state.transition.name.lower()
+
+    async def async_select_option(self, option: str) -> None:
+        await self._device.async_send([OPTIONS[option]])
+```
+
+**Step 4: `switch.py`**
+
+```python
+"""Switches for the light sensor (LDR) and the seconds display."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from . import CltConfigEntry
+from .coordinator import CltDevice
+from .entity import CltEntity
+from .protocol import Command
+from .state import plan_toggle
+
+SWITCHES: dict[str, Command] = {"ldr": Command.LDR, "seconds": Command.SECONDS}
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: CltConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
+) -> None:
+    async_add_entities(CltToggleSwitch(entry.runtime_data, key, command) for key, command in SWITCHES.items())
+
+
+class CltToggleSwitch(CltEntity, SwitchEntity):
+    """A clock toggle with assumed state."""
+
+    _attr_assumed_state = True
+
+    def __init__(self, device: CltDevice, key: str, command: Command) -> None:
+        super().__init__(device, key)
+        self._key = key
+        self._command = command
+
+    @property
+    def is_on(self) -> bool:
+        return getattr(self._device.state, self._key)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._device.async_send(plan_toggle(current=self.is_on, target=True, command=self._command))
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._device.async_send(plan_toggle(current=self.is_on, target=False, command=self._command))
+```
+
+**Step 5: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_select_switch.py -q`
+Expected: alle PASS
+
+**Step 6: Commit**
+
+```bash
+git add custom_components/clt_wortuhr/select.py custom_components/clt_wortuhr/switch.py tests/ha/test_select_switch.py
+git commit -m "Add transition select and LDR/seconds switches"
+```
+
+---
+
+### Task 14: Buttons
+
+**Files:**
+- Modify: `custom_components/clt_wortuhr/button.py`
+- Test: `tests/ha/test_button.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for button entities."""
+
+from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN, SERVICE_PRESS
+from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.const import DOMAIN
+from custom_components.clt_wortuhr.protocol import Command
+
+from .conftest import ADDRESS, FakeClient, entity_id_for
+
+
+async def test_hour_plus(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, "hour_plus")
+    await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[0].sent == [Command.HOUR_PLUS]
+
+
+async def test_brighter_updates_known_level(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    setup_entry.runtime_data.set_assumed(level=3)
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, "brighter")
+    await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert setup_entry.runtime_data.state.level == 4
+
+
+async def test_raw_buttons_disabled_by_default(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    registry = er.async_get(hass)
+    raw = [e for e in er.async_entries_for_config_entry(registry, setup_entry.entry_id) if "_raw_" in e.unique_id]
+    assert len(raw) == 15
+    assert all(e.disabled_by is er.RegistryEntryDisabler.INTEGRATION for e in raw)
+
+
+async def test_total_button_count(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    registry = er.async_get(hass)
+    buttons = [
+        e for e in er.async_entries_for_config_entry(registry, setup_entry.entry_id) if e.domain == BUTTON_DOMAIN
+    ]
+    assert len(buttons) == 24
+```
+
+**Step 2: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_button.py -q`
+Expected: FAIL
+
+**Step 3: `button.py`**
+
+```python
+"""Buttons: one per remote key; keys covered by other entities are disabled by default."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from . import CltConfigEntry
+from .coordinator import CltDevice
+from .entity import CltEntity
+from .protocol import Command
+
+
+@dataclass(frozen=True, kw_only=True)
+class CltButtonDescription(ButtonEntityDescription):
+    """Button bound to one remote key."""
+
+    command: Command
+
+
+def _main(key: str, command: Command, icon: str) -> CltButtonDescription:
+    return CltButtonDescription(key=key, translation_key=key, command=command, icon=icon)
+
+
+def _raw(command: Command) -> CltButtonDescription:
+    key = f"raw_{command.name.lower()}"
+    return CltButtonDescription(
+        key=key,
+        translation_key=key,
+        command=command,
+        icon="mdi:remote",
+        entity_registry_enabled_default=False,
+    )
+
+
+BUTTONS: tuple[CltButtonDescription, ...] = (
+    _main("time", Command.TIME, "mdi:clock-outline"),
+    _main("region", Command.REGION, "mdi:earth"),
+    _main("mode", Command.MODE, "mdi:swap-horizontal"),
+    _main("hour_plus", Command.HOUR_PLUS, "mdi:clock-plus-outline"),
+    _main("hour_minus", Command.HOUR_MINUS, "mdi:clock-minus-outline"),
+    _main("minute_plus", Command.MINUTE_PLUS, "mdi:plus"),
+    _main("minute_minus", Command.MINUTE_MINUS, "mdi:minus"),
+    _main("brighter", Command.BRIGHTER, "mdi:brightness-7"),
+    _main("darker", Command.DARKER, "mdi:brightness-5"),
+    *(
+        _raw(command)
+        for command in (
+            Command.POWER,
+            Command.RED,
+            Command.GREEN,
+            Command.DARK_BLUE,
+            Command.PINK,
+            Command.WHITE,
+            Command.LIGHT_BLUE,
+            Command.YELLOW,
+            Command.RAINBOW,
+            Command.NORMAL,
+            Command.FADE,
+            Command.MATRIX,
+            Command.SLIDE,
+            Command.LDR,
+            Command.SECONDS,
+        )
+    ),
+)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: CltConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
+) -> None:
+    async_add_entities(CltButton(entry.runtime_data, description) for description in BUTTONS)
+
+
+class CltButton(CltEntity, ButtonEntity):
+    """Sends one remote key."""
+
+    entity_description: CltButtonDescription
+
+    def __init__(self, device: CltDevice, description: CltButtonDescription) -> None:
+        super().__init__(device, description.key)
+        self.entity_description = description
+
+    async def async_press(self) -> None:
+        await self._device.async_send([self.entity_description.command])
+```
+
+Die Übersetzungsschlüssel `raw_power`, `raw_ldr`, `raw_seconds` aus Task 9 passen zu `_raw()`
+(`Command.POWER` → `raw_power`, `Command.LDR` → `raw_ldr`, `Command.SECONDS` → `raw_seconds`).
+
+**Step 4: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_button.py -q`
+Expected: alle PASS
+
+**Step 5: Commit**
+
+```bash
+git add custom_components/clt_wortuhr/button.py tests/ha/test_button.py
+git commit -m "Add button entities for all remote keys"
+```
+
+---
+
+### Task 15: Service `set_assumed_state`
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/services.py`
+- Create: `custom_components/clt_wortuhr/services.yaml`
+- Modify: `custom_components/clt_wortuhr/__init__.py` (`async_setup`)
+- Test: `tests/ha/test_services.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for the set_assumed_state service."""
+
+import pytest
+
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import device_registry as dr
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.const import DOMAIN, SERVICE_SET_ASSUMED_STATE
+from custom_components.clt_wortuhr.protocol import Command
+
+from .conftest import ADDRESS, FakeClient
+
+
+async def test_set_assumed_state_sends_nothing(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, ADDRESS)})
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SET_ASSUMED_STATE,
+        {"device_id": device.id, "power": False, "color": "pink", "brightness_level": 3, "transition": "fade"},
+        blocking=True,
+    )
+    state = setup_entry.runtime_data.state
+    assert (state.power, state.color, state.level, state.transition) == (False, Command.PINK, 3, Command.FADE)
+    assert fake_clients[0].sent == []
+
+
+async def test_unknown_device(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SET_ASSUMED_STATE, {"device_id": "nope", "power": True}, blocking=True
+        )
+```
+
+**Step 2: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_services.py -q`
+Expected: FAIL mit `ServiceNotFound`
+
+**Step 3: `services.py`**
+
+```python
+"""Integration-wide services."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv, device_registry as dr
+
+from .const import DOMAIN, SERVICE_SET_ASSUMED_STATE
+from .coordinator import CltDevice
+from .protocol import COLOR_HS, TRANSITION_COMMANDS, Command
+
+COLOR_NAMES = [c.name.lower() for c in (*COLOR_HS, Command.RAINBOW)]
+TRANSITION_NAMES = [c.name.lower() for c in TRANSITION_COMMANDS]
+
+SCHEMA = vol.Schema(
+    {
+        vol.Required("device_id"): cv.string,
+        vol.Optional("power"): cv.boolean,
+        vol.Optional("color"): vol.In(COLOR_NAMES),
+        vol.Optional("brightness_level"): vol.All(vol.Coerce(int), vol.Range(min=1, max=64)),
+        vol.Optional("transition"): vol.In(TRANSITION_NAMES),
+        vol.Optional("ldr"): cv.boolean,
+        vol.Optional("seconds"): cv.boolean,
+    }
+)
+
+
+def _device_for(hass: HomeAssistant, device_id: str) -> CltDevice:
+    if (device := dr.async_get(hass).async_get(device_id)) is not None:
+        for entry_id in device.config_entries:
+            entry = hass.config_entries.async_get_entry(entry_id)
+            if entry is not None and entry.domain == DOMAIN and hasattr(entry, "runtime_data"):
+                return entry.runtime_data
+    raise ServiceValidationError(
+        translation_domain=DOMAIN,
+        translation_key="unknown_device",
+        translation_placeholders={"device_id": device_id},
+    )
+
+
+@callback
+def async_register_services(hass: HomeAssistant) -> None:
+    """Register services once for the whole integration."""
+
+    @callback
+    def set_assumed_state(call: ServiceCall) -> None:
+        device = _device_for(hass, call.data["device_id"])
+        changes: dict[str, Any] = {}
+        for key in ("power", "ldr", "seconds"):
+            if key in call.data:
+                changes[key] = call.data[key]
+        if "color" in call.data:
+            changes["color"] = Command[call.data["color"].upper()]
+        if "transition" in call.data:
+            changes["transition"] = Command[call.data["transition"].upper()]
+        if "brightness_level" in call.data:
+            changes["level"] = min(call.data["brightness_level"], device.steps)
+        device.set_assumed(**changes)
+
+    hass.services.async_register(DOMAIN, SERVICE_SET_ASSUMED_STATE, set_assumed_state, schema=SCHEMA)
+```
+
+**Step 4: `services.yaml`**
+
+```yaml
+set_assumed_state:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: clt_wortuhr
+    power:
+      selector:
+        boolean:
+    color:
+      selector:
+        select:
+          translation_key: color
+          options: [red, green, dark_blue, pink, white, light_blue, yellow, rainbow]
+    brightness_level:
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    transition:
+      selector:
+        select:
+          options: [normal, fade, matrix, slide]
+    ldr:
+      selector:
+        boolean:
+    seconds:
+      selector:
+        boolean:
+```
+
+Für `translation_key: color` in beiden Übersetzungsdateien unter der obersten Ebene ergänzen:
+
+```json
+"selector": {
+  "color": {
+    "options": {
+      "red": "Red", "green": "Green", "dark_blue": "Dark blue", "pink": "Pink",
+      "white": "White", "light_blue": "Light blue", "yellow": "Yellow", "rainbow": "Rainbow"
+    }
+  }
+}
+```
+
+(Deutsch: Rot, Grün, Dunkelblau, Pink, Weiß, Hellblau, Gelb, Regenbogen.)
+
+**Step 5: In `__init__.py` registrieren**
+
+```python
+from .services import async_register_services
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up services and frontend once for all clocks."""
+    async_register_services(hass)
+    return True
+```
+
+**Step 6: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha -q`
+Expected: alle PASS
+
+**Step 7: Commit**
+
+```bash
+git add custom_components/clt_wortuhr tests/ha/test_services.py
+git commit -m "Add set_assumed_state service"
+```
+
+---
+
+### Task 16: Config Flow und Options Flow
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/config_flow.py`
+- Test: `tests/ha/test_config_flow.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for the config and options flow."""
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from homeassistant.config_entries import SOURCE_BLUETOOTH, SOURCE_USER
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.const import (
+    CONF_BRIGHTNESS_STEPS,
+    CONF_COMMAND_DELAY_MS,
+    CONF_INITIAL_LDR,
+    CONF_INITIAL_POWER,
+    CONF_INITIAL_SECONDS,
+    CONF_KEEP_CONNECTED,
+    DOMAIN,
+)
+
+from .conftest import ADDRESS, NAME, make_service_info
+
+FLOW = "custom_components.clt_wortuhr.config_flow"
+
+
+@pytest.fixture(autouse=True)
+def _no_setup():
+    with patch("custom_components.clt_wortuhr.async_setup_entry", return_value=True):
+        yield
+
+
+async def _finish(hass: HomeAssistant, flow_id: str) -> dict:
+    result = await hass.config_entries.flow.async_configure(flow_id, {"next_step_id": "initial_state"})
+    assert result["type"] is FlowResultType.FORM
+    return await hass.config_entries.flow.async_configure(
+        flow_id, {CONF_INITIAL_POWER: False, CONF_INITIAL_LDR: True, CONF_INITIAL_SECONDS: False}
+    )
+
+
+async def test_bluetooth_discovery(hass: HomeAssistant) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
+    )
+    assert result["type"] is FlowResultType.MENU
+    assert result["step_id"] == "bluetooth_confirm"
+    result = await _finish(hass, result["flow_id"])
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["title"] == NAME
+    assert result["data"] == {
+        "address": ADDRESS,
+        CONF_INITIAL_POWER: False,
+        CONF_INITIAL_LDR: True,
+        CONF_INITIAL_SECONDS: False,
+    }
+    assert result["result"].unique_id == ADDRESS
+
+
+async def test_identify_returns_to_menu(hass: HomeAssistant) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
+    )
+    with patch(f"{FLOW}.async_identify", AsyncMock()) as identify:
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "identify"})
+    identify.assert_awaited_once()
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.MENU
+
+
+async def test_identify_failure_shows_error(hass: HomeAssistant) -> None:
+    from custom_components.clt_wortuhr.client import CltConnectionError
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
+    )
+    with patch(f"{FLOW}.async_identify", AsyncMock(side_effect=CltConnectionError("x"))):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "identify"})
+    assert result["errors"] == {"base": "cannot_connect"}
+
+
+async def test_user_flow_lists_clocks(hass: HomeAssistant) -> None:
+    other = make_service_info(address="AA:BB:CC:DD:EE:99", name="SomeLamp")
+    with patch(f"{FLOW}.async_discovered_service_info", return_value=[make_service_info(), other]):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    assert result["type"] is FlowResultType.FORM
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"address": ADDRESS})
+    assert result["type"] is FlowResultType.MENU
+    result = await _finish(hass, result["flow_id"])
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_user_flow_no_devices(hass: HomeAssistant) -> None:
+    with patch(f"{FLOW}.async_discovered_service_info", return_value=[]):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "no_devices_found"
+
+
+async def test_already_configured(hass: HomeAssistant) -> None:
+    MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS}).add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+
+async def test_options_flow(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_BRIGHTNESS_STEPS: 16, CONF_COMMAND_DELAY_MS: 200, CONF_KEEP_CONNECTED: False},
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {CONF_BRIGHTNESS_STEPS: 16, CONF_COMMAND_DELAY_MS: 200, CONF_KEEP_CONNECTED: False}
+```
+
+**Step 2: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_config_flow.py -q`
+Expected: FAIL (`Flow handler not found` o. ä.)
+
+**Step 3: `config_flow.py`**
+
+```python
+"""Config and options flow for CLT word clocks."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.components.bluetooth import (
+    BluetoothServiceInfoBleak,
+    async_ble_device_from_address,
+    async_discovered_service_info,
+)
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.const import CONF_ADDRESS
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import selector
+
+from .client import CltClient, CltConnectionError
+from .const import (
+    CONF_BRIGHTNESS_STEPS,
+    CONF_COMMAND_DELAY_MS,
+    CONF_INITIAL_LDR,
+    CONF_INITIAL_POWER,
+    CONF_INITIAL_SECONDS,
+    CONF_KEEP_CONNECTED,
+    DEFAULT_BRIGHTNESS_STEPS,
+    DEFAULT_COMMAND_DELAY_MS,
+    DEFAULT_KEEP_CONNECTED,
+    DOMAIN,
+    IDENTIFY_DELAY,
+    IDENTIFY_TOGGLES,
+)
+from .protocol import NAME_PREFIX, Command
+
+
+async def async_identify(hass: HomeAssistant, address: str, name: str) -> None:
+    """Switch the clock off and on twice so the user can see which one it is."""
+    client = CltClient(
+        name,
+        lambda: async_ble_device_from_address(hass, address, connectable=True),
+        command_delay=IDENTIFY_DELAY,
+        keep_connected=False,
+        idle_timeout=0,
+    )
+    await client.start()
+    try:
+        await client.send([Command.POWER] * IDENTIFY_TOGGLES)
+    finally:
+        await client.stop()
+
+
+class CltConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Set up a CLT clock."""
+
+    VERSION = 1
+
+    def __init__(self) -> None:
+        self._discovery: BluetoothServiceInfoBleak | None = None
+        self._candidates: dict[str, BluetoothServiceInfoBleak] = {}
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        return CltOptionsFlow()
+
+    async def async_step_bluetooth(self, discovery_info: BluetoothServiceInfoBleak) -> ConfigFlowResult:
+        await self.async_set_unique_id(discovery_info.address)
+        self._abort_if_unique_id_configured()
+        self._discovery = discovery_info
+        self.context["title_placeholders"] = {"name": discovery_info.name}
+        return await self.async_step_bluetooth_confirm()
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            address = user_input[CONF_ADDRESS]
+            await self.async_set_unique_id(address, raise_on_progress=False)
+            self._abort_if_unique_id_configured()
+            self._discovery = self._candidates[address]
+            return await self.async_step_bluetooth_confirm()
+
+        configured = self._async_current_ids(include_ignore=False)
+        for info in async_discovered_service_info(self.hass, connectable=True):
+            if info.address in configured or not (info.name or "").startswith(NAME_PREFIX):
+                continue
+            self._candidates[info.address] = info
+        if not self._candidates:
+            return self.async_abort(reason="no_devices_found")
+        choices = {
+            address: f"{info.name} ({address}, {info.rssi} dBm)" for address, info in self._candidates.items()
+        }
+        return self.async_show_form(
+            step_id="user", data_schema=vol.Schema({vol.Required(CONF_ADDRESS): vol.In(choices)})
+        )
+
+    async def async_step_bluetooth_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        assert self._discovery is not None
+        return self.async_show_menu(
+            step_id="bluetooth_confirm",
+            menu_options=["identify", "initial_state"],
+            description_placeholders={
+                "name": self._discovery.name,
+                "address": self._discovery.address,
+                "rssi": str(self._discovery.rssi),
+            },
+        )
+
+    async def async_step_identify(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        assert self._discovery is not None
+        if user_input is not None:
+            return await self.async_step_bluetooth_confirm()
+        errors: dict[str, str] = {}
+        try:
+            await async_identify(self.hass, self._discovery.address, self._discovery.name)
+        except (CltConnectionError, asyncio.TimeoutError):
+            errors["base"] = "cannot_connect"
+        return self.async_show_form(step_id="identify", data_schema=vol.Schema({}), errors=errors)
+
+    async def async_step_initial_state(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        assert self._discovery is not None
+        if user_input is not None:
+            return self.async_create_entry(
+                title=self._discovery.name,
+                data={CONF_ADDRESS: self._discovery.address, **user_input},
+            )
+        return self.async_show_form(
+            step_id="initial_state",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_INITIAL_POWER, default=True): bool,
+                    vol.Required(CONF_INITIAL_LDR, default=False): bool,
+                    vol.Required(CONF_INITIAL_SECONDS, default=False): bool,
+                }
+            ),
+        )
+
+
+class CltOptionsFlow(OptionsFlow):
+    """Change brightness steps, command pause and connection mode."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        options = self.config_entry.options
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_BRIGHTNESS_STEPS, default=options.get(CONF_BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_STEPS)
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(min=2, max=64, step=1, mode=selector.NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    CONF_COMMAND_DELAY_MS, default=options.get(CONF_COMMAND_DELAY_MS, DEFAULT_COMMAND_DELAY_MS)
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=20, max=1000, step=10, unit_of_measurement="ms", mode=selector.NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Required(
+                    CONF_KEEP_CONNECTED, default=options.get(CONF_KEEP_CONNECTED, DEFAULT_KEEP_CONNECTED)
+                ): bool,
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema)
+```
+
+Hinweis: `NumberSelector` liefert `float`. In `coordinator.py` deshalb `int(...)` um
+`entry.options.get(CONF_BRIGHTNESS_STEPS, ...)` legen. Der Options-Test übergibt `int`, der Vergleich bleibt gültig.
+
+**Step 4: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_config_flow.py -q`
+Expected: alle PASS
+
+**Step 5: Gesamtlauf**
+
+Run: `.\tools\run-tests.ps1 -q`
+Expected: alle PASS
+
+**Step 6: Commit**
+
+```bash
+git add custom_components/clt_wortuhr tests/ha/test_config_flow.py
+git commit -m "Add config flow with discovery, identify and options"
+```
+
+---
+
+### Task 17: Diagnose
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/diagnostics.py`
+- Test: `tests/ha/test_diagnostics.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""Tests for diagnostics."""
+
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.diagnostics import async_get_config_entry_diagnostics
+from custom_components.clt_wortuhr.protocol import Command
+
+from .conftest import ADDRESS, FakeClient
+
+
+async def test_diagnostics_redacts_address(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    fake_clients[0].history.append((1.0, "POWER"))
+    result = await async_get_config_entry_diagnostics(hass, setup_entry)
+    assert ADDRESS not in str(result)
+    assert result["state"]["power"] is True
+    assert result["history"] == [{"time": 1.0, "command": "POWER"}]
+    assert result["connected"] is True
+```
+
+**Step 2: Test laufen lassen** → FAIL (`ModuleNotFoundError`)
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_diagnostics.py -q`
+
+**Step 3: `diagnostics.py`**
+
+```python
+"""Diagnostics for CLT clocks."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.components.diagnostics import async_redact_data
+from homeassistant.core import HomeAssistant
+
+from . import CltConfigEntry
+
+TO_REDACT = {"address", "unique_id"}
+
+
+async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: CltConfigEntry) -> dict[str, Any]:
+    """Return diagnostics for one clock."""
+    device = entry.runtime_data
+    return {
+        "entry": async_redact_data(
+            {"unique_id": entry.unique_id, "data": dict(entry.data), "options": dict(entry.options)},
+            TO_REDACT,
+        ),
+        "state": device.state.to_dict(),
+        "steps": device.steps,
+        "keep_connected": device.keep_connected,
+        "connected": device.client.connected,
+        "rssi": device.rssi,
+        "history": [{"time": t, "command": c} for t, c in device.client.history],
+    }
+```
+
+**Step 4: Tests laufen lassen** → PASS
+
+**Step 5: Commit**
+
+```bash
+git add custom_components/clt_wortuhr/diagnostics.py tests/ha/test_diagnostics.py
+git commit -m "Add diagnostics"
+```
+
+---
+
+# Phase 3: Dashboard-Karten
+
+Für alle Tasks dieser Phase gilt: ui-taste-skill anwenden. Arbeitsverzeichnis `frontend/` (Windows, npm).
+
+### Task 18: Frontend-Gerüst
+
+**Files:**
+- Create: `frontend/package.json`, `frontend/tsconfig.json`, `frontend/rollup.config.mjs`
+- Create: `frontend/src/types.ts`, `frontend/src/model.ts`
+
+**Step 1: Projekt anlegen**
+
+```powershell
+New-Item -ItemType Directory -Force frontend/src | Out-Null
+Set-Location frontend
+npm init -y
+npm install lit
+npm install -D typescript rollup @rollup/plugin-typescript @rollup/plugin-node-resolve @rollup/plugin-terser tslib
+```
+
+In `package.json` setzen: `"private": true`, `"type": "module"` und
+
+```json
+"scripts": {
+  "build": "rollup -c",
+  "watch": "rollup -c -w",
+  "lint": "tsc --noEmit"
+}
+```
+
+**Step 2: `tsconfig.json`**
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2021", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "useDefineForClassFields": false,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src"]
+}
+```
+
+**Step 3: `rollup.config.mjs`**
+
+```js
+import resolve from "@rollup/plugin-node-resolve";
+import typescript from "@rollup/plugin-typescript";
+import terser from "@rollup/plugin-terser";
+
+export default {
+  input: "src/index.ts",
+  output: {
+    file: "../custom_components/clt_wortuhr/www/clt-wortuhr-cards.js",
+    format: "es",
+  },
+  plugins: [resolve(), typescript({ noEmit: false, outDir: undefined }), terser()],
+};
+```
+
+**Step 4: `src/types.ts`**
+
+```ts
+export interface HassEntity {
+  entity_id: string;
+  state: string;
+  attributes: Record<string, any>;
+}
+
+export interface HassEntityRegistryEntry {
+  entity_id: string;
+  device_id?: string | null;
+  platform?: string;
+  translation_key?: string | null;
+}
+
+export interface HassDevice {
+  id: string;
+  name?: string | null;
+  name_by_user?: string | null;
+}
+
+export interface HomeAssistant {
+  states: Record<string, HassEntity>;
+  entities: Record<string, HassEntityRegistryEntry>;
+  devices: Record<string, HassDevice>;
+  language: string;
+  callService(domain: string, service: string, data?: Record<string, unknown>): Promise<unknown>;
+}
+
+export interface CardConfig {
+  type: string;
+  device_id?: string;
+  name?: string;
+  show_time?: boolean;
+}
+```
+
+**Step 5: `src/model.ts`**
+
+```ts
+import type { HassEntity, HomeAssistant } from "./types";
+
+export const DOMAIN = "clt_wortuhr";
+export const CARD_VERSION = "0.1.0";
+
+export interface ClockColor {
+  key: string;
+  css: string;
+  hs?: [number, number];
+}
+
+export const COLORS: ClockColor[] = [
+  { key: "red", css: "#e53935", hs: [0, 100] },
+  { key: "green", css: "#43a047", hs: [120, 100] },
+  { key: "dark_blue", css: "#3949ab", hs: [240, 100] },
+  { key: "pink", css: "#d81b60", hs: [320, 100] },
+  { key: "white", css: "#f5f5f5", hs: [0, 0] },
+  { key: "light_blue", css: "#29b6f6", hs: [200, 100] },
+  { key: "yellow", css: "#fdd835", hs: [60, 100] },
+  {
+    key: "rainbow",
+    css: "conic-gradient(#e53935, #fdd835, #43a047, #29b6f6, #3949ab, #d81b60, #e53935)",
+  },
+];
+
+export const TRANSITIONS = ["normal", "fade", "matrix", "slide"] as const;
+
+export interface ClockEntities {
+  light?: string;
+  transition?: string;
+  ldr?: string;
+  seconds?: string;
+  buttons: Record<string, string>;
+}
+
+/** Find the entities of one clock through the entity registry. */
+export function findEntities(hass: HomeAssistant, deviceId: string | undefined): ClockEntities {
+  const result: ClockEntities = { buttons: {} };
+  if (!deviceId) return result;
+  for (const entry of Object.values(hass.entities)) {
+    if (entry.platform !== DOMAIN || entry.device_id !== deviceId) continue;
+    const domain = entry.entity_id.split(".")[0];
+    const key = entry.translation_key ?? "";
+    if (domain === "light") result.light = entry.entity_id;
+    else if (domain === "select") result.transition = entry.entity_id;
+    else if (domain === "switch" && key === "ldr") result.ldr = entry.entity_id;
+    else if (domain === "switch" && key === "seconds") result.seconds = entry.entity_id;
+    else if (domain === "button" && key) result.buttons[key] = entry.entity_id;
+  }
+  return result;
+}
+
+export function firstClockDevice(hass: HomeAssistant): string | undefined {
+  return Object.values(hass.entities).find((e) => e.platform === DOMAIN && e.device_id)?.device_id ?? undefined;
+}
+
+export function deviceName(hass: HomeAssistant, deviceId?: string): string {
+  const device = deviceId ? hass.devices[deviceId] : undefined;
+  return device?.name_by_user || device?.name || "CLT Wortuhr";
+}
+
+export function colorOf(light?: HassEntity): ClockColor | undefined {
+  const key = light?.attributes.clock_color;
+  return COLORS.find((c) => c.key === key);
+}
+
+export function isAvailable(entity?: HassEntity): boolean {
+  return !!entity && entity.state !== "unavailable";
+}
+
+const TEXT: Record<string, Record<string, string>> = {
+  de: {
+    choose_device: "Bitte im Karteneditor eine Uhr wählen.",
+    unavailable: "Nicht erreichbar",
+    sync: "Zustand abgleichen",
+    sync_hint: "Korrigiert nur, was Home Assistant annimmt. Es wird nichts gesendet.",
+    save: "Übernehmen",
+    on: "An",
+    ldr: "Lichtsensor",
+    seconds: "Sekunden",
+    color: "Farbe",
+    transition: "Übergang",
+    level: "Helligkeitsstufe",
+    region: "Region",
+    mode: "Mode",
+    time: "Zeit",
+    hour: "Std",
+    minute: "Min",
+    device: "Uhr",
+    name: "Name (optional)",
+    show_time: "Tasten zum Stellen der Uhrzeit zeigen",
+  },
+  en: {
+    choose_device: "Choose a clock in the card editor.",
+    unavailable: "Unavailable",
+    sync: "Correct state",
+    sync_hint: "Only corrects what Home Assistant assumes. Nothing is sent.",
+    save: "Apply",
+    on: "On",
+    ldr: "Light sensor",
+    seconds: "Seconds",
+    color: "Color",
+    transition: "Transition",
+    level: "Brightness level",
+    region: "Region",
+    mode: "Mode",
+    time: "Time",
+    hour: "Hr",
+    minute: "Min",
+    device: "Clock",
+    name: "Name (optional)",
+    show_time: "Show time setting keys",
+  },
+};
+
+export function t(hass: HomeAssistant | undefined, key: string): string {
+  const lang = hass?.language?.startsWith("de") ? "de" : "en";
+  return TEXT[lang][key] ?? key;
+}
+```
+
+**Step 6: Commit** (nach Task 19, sobald der Build durchläuft)
+
+---
+
+### Task 19: Fernbedienungskarte
+
+**Files:**
+- Create: `frontend/src/remote-card.ts`
+- Create: `frontend/src/index.ts`
+
+**Step 1: `src/remote-card.ts`**
+
+```ts
+import { LitElement, css, html, nothing } from "lit";
+import type { CardConfig, HomeAssistant } from "./types";
+import {
+  COLORS,
+  TRANSITIONS,
+  colorOf,
+  deviceName,
+  findEntities,
+  firstClockDevice,
+  isAvailable,
+  t,
+} from "./model";
+
+export class CltWortuhrRemoteCard extends LitElement {
+  static properties = {
+    hass: { attribute: false },
+    _config: { state: true },
+    _syncOpen: { state: true },
+  };
+
+  hass?: HomeAssistant;
+  private _config?: CardConfig;
+  private _syncOpen = false;
+
+  static getConfigElement(): HTMLElement {
+    return document.createElement("clt-wortuhr-card-editor");
+  }
+
+  static getStubConfig(hass: HomeAssistant): Partial<CardConfig> {
+    return { device_id: firstClockDevice(hass), show_time: true };
+  }
+
+  setConfig(config: CardConfig): void {
+    this._config = { show_time: true, ...config };
+  }
+
+  getCardSize(): number {
+    return 8;
+  }
+
+  getGridOptions() {
+    return { columns: 12, min_columns: 6, rows: "auto" };
+  }
+
+  private _call(domain: string, service: string, data: Record<string, unknown>): void {
+    this.hass?.callService(domain, service, data);
+  }
+
+  private _press(key: string): void {
+    const entityId = findEntities(this.hass!, this._config?.device_id).buttons[key];
+    if (entityId) this._call("button", "press", { entity_id: entityId });
+  }
+
+  protected render() {
+    if (!this.hass || !this._config) return nothing;
+    if (!this._config.device_id) {
+      return html`<ha-card><div class="hint">${t(this.hass, "choose_device")}</div></ha-card>`;
+    }
+    const ents = findEntities(this.hass, this._config.device_id);
+    const light = ents.light ? this.hass.states[ents.light] : undefined;
+    const available = isAvailable(light);
+    const on = light?.state === "on";
+    const active = colorOf(light);
+    const transition = ents.transition ? this.hass.states[ents.transition]?.state : undefined;
+    const ldrOn = ents.ldr ? this.hass.states[ents.ldr]?.state === "on" : false;
+    const secondsOn = ents.seconds ? this.hass.states[ents.seconds]?.state === "on" : false;
+    const level: number | null = light?.attributes.brightness_level ?? null;
+    const steps: number = light?.attributes.brightness_steps ?? 10;
+    const name = this._config.name || deviceName(this.hass, this._config.device_id);
+
+    return html`
+      <ha-card>
+        <div class="header">
+          <span class="dot ${available ? "ok" : ""}"></span>
+          <span class="name">${name}</span>
+          ${available ? nothing : html`<span class="muted">${t(this.hass, "unavailable")}</span>`}
+          <button class="icon-btn" title=${t(this.hass, "sync")} @click=${() => (this._syncOpen = !this._syncOpen)}>
+            <ha-icon icon="mdi:dots-vertical"></ha-icon>
+          </button>
+        </div>
+        ${this._syncOpen ? this._renderSync(on, active?.key, level, transition, ldrOn, secondsOn, steps) : nothing}
+        <div class="body ${available ? "" : "disabled"}">
+          <div class="row four">
+            ${this._config.show_time
+              ? html`<button class="key" @click=${() => this._press("time")} title=${t(this.hass, "time")}>
+                  <ha-icon icon="mdi:clock-outline"></ha-icon>
+                </button>`
+              : html`<span></span>`}
+            <button class="key text" @click=${() => this._press("region")}>${t(this.hass, "region")}</button>
+            <button
+              class="key text ${secondsOn ? "active" : ""}"
+              @click=${() => ents.seconds && this._call("switch", "toggle", { entity_id: ents.seconds })}
+            >
+              ${t(this.hass, "seconds")}
+            </button>
+            <button
+              class="key power ${on ? "active" : ""}"
+              @click=${() => ents.light && this._call("light", on ? "turn_off" : "turn_on", { entity_id: ents.light })}
+            >
+              <ha-icon icon="mdi:power"></ha-icon>
+            </button>
+          </div>
+
+          <div class="panel colors">
+            ${COLORS.map(
+              (c) => html`<button
+                class="swatch ${active?.key === c.key ? "selected" : ""}"
+                style="background:${c.css}"
+                aria-label=${c.key}
+                @click=${() =>
+                  ents.light &&
+                  this._call(
+                    "light",
+                    "turn_on",
+                    c.hs ? { entity_id: ents.light, hs_color: c.hs } : { entity_id: ents.light, effect: "rainbow" },
+                  )}
+              ></button>`,
+            )}
+          </div>
+
+          <div class="panel row four">
+            ${TRANSITIONS.map(
+              (option) => html`<button
+                class="key text ${transition === option ? "active" : ""}"
+                @click=${() =>
+                  ents.transition && this._call("select", "select_option", { entity_id: ents.transition, option })}
+              >
+                ${option[0].toUpperCase() + option.slice(1)}
+              </button>`,
+            )}
+          </div>
+
+          <div class="row bottom">
+            ${this._config.show_time
+              ? html`<div class="panel grid2">
+                  <button class="key text" @click=${() => this._press("hour_plus")}>${t(this.hass, "hour")} +</button>
+                  <button class="key text" @click=${() => this._press("minute_plus")}>${t(this.hass, "minute")} +</button>
+                  <button class="key text" @click=${() => this._press("hour_minus")}>${t(this.hass, "hour")} −</button>
+                  <button class="key text" @click=${() => this._press("minute_minus")}>${t(this.hass, "minute")} −</button>
+                </div>`
+              : nothing}
+            <div class="panel stack">
+              <button class="key" @click=${() => this._press("brighter")}><ha-icon icon="mdi:brightness-7"></ha-icon></button>
+              <button class="key" @click=${() => this._press("darker")}><ha-icon icon="mdi:brightness-5"></ha-icon></button>
+            </div>
+            <div class="panel stack">
+              <button
+                class="key text ${ldrOn ? "active" : ""}"
+                @click=${() => ents.ldr && this._call("switch", "toggle", { entity_id: ents.ldr })}
+              >
+                LDR
+              </button>
+              <button class="key text" @click=${() => this._press("mode")}>${t(this.hass, "mode")}</button>
+            </div>
+          </div>
+
+          <div class="level" title="${level ?? "?"}/${steps}">
+            <div class="level-fill" style="width:${level ? (level / steps) * 100 : 0}%"></div>
+          </div>
+        </div>
+      </ha-card>
+    `;
+  }
+
+  private _renderSync(
+    on: boolean,
+    color: string | undefined,
+    level: number | null,
+    transition: string | undefined,
+    ldr: boolean,
+    seconds: boolean,
+    steps: number,
+  ) {
+    const submit = (ev: Event) => {
+      ev.preventDefault();
+      const form = ev.target as HTMLFormElement;
+      const data = new FormData(form);
+      const payload: Record<string, unknown> = {
+        device_id: this._config!.device_id,
+        power: data.get("power") === "on",
+        ldr: data.get("ldr") === "on",
+        seconds: data.get("seconds") === "on",
+        color: data.get("color"),
+        transition: data.get("transition"),
+      };
+      const lvl = Number(data.get("level"));
+      if (lvl >= 1) payload.brightness_level = lvl;
+      this._call("clt_wortuhr", "set_assumed_state", payload);
+      this._syncOpen = false;
+    };
+    return html`
+      <form class="sync" @submit=${submit}>
+        <p class="muted">${t(this.hass, "sync_hint")}</p>
+        <label><input type="checkbox" name="power" ?checked=${on} /> ${t(this.hass, "on")}</label>
+        <label><input type="checkbox" name="ldr" ?checked=${ldr} /> ${t(this.hass, "ldr")}</label>
+        <label><input type="checkbox" name="seconds" ?checked=${seconds} /> ${t(this.hass, "seconds")}</label>
+        <label
+          >${t(this.hass, "color")}
+          <select name="color">
+            ${COLORS.map((c) => html`<option value=${c.key} ?selected=${c.key === color}>${c.key}</option>`)}
+          </select>
+        </label>
+        <label
+          >${t(this.hass, "transition")}
+          <select name="transition">
+            ${TRANSITIONS.map((o) => html`<option value=${o} ?selected=${o === transition}>${o}</option>`)}
+          </select>
+        </label>
+        <label
+          >${t(this.hass, "level")}
+          <input type="number" name="level" min="1" max=${steps} .value=${level ? String(level) : ""} />
+        </label>
+        <button type="submit" class="key text">${t(this.hass, "save")}</button>
+      </form>
+    `;
+  }
+
+  static styles = css`
+    :host {
+      --clt-gap: 12px;
+      --clt-key: 56px;
+    }
+    ha-card {
+      padding: 16px;
+    }
+    .hint {
+      padding: 8px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: var(--clt-gap);
+    }
+    .name {
+      font-weight: 500;
+      flex: 1;
+    }
+    .muted {
+      color: var(--secondary-text-color);
+      font-size: 0.85em;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--error-color);
+    }
+    .dot.ok {
+      background: var(--success-color, #43a047);
+    }
+    .body.disabled {
+      opacity: 0.4;
+      pointer-events: none;
+    }
+    .row {
+      display: grid;
+      gap: var(--clt-gap);
+      margin-bottom: var(--clt-gap);
+    }
+    .four {
+      grid-template-columns: repeat(4, 1fr);
+    }
+    .panel {
+      background: var(--secondary-background-color);
+      border-radius: 16px;
+      padding: 10px;
+      margin-bottom: var(--clt-gap);
+    }
+    .colors {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: var(--clt-gap);
+      justify-items: center;
+    }
+    .bottom {
+      grid-template-columns: 2fr 1fr 1fr;
+      align-items: stretch;
+    }
+    .grid2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin: 0;
+    }
+    .stack {
+      display: grid;
+      gap: 8px;
+      margin: 0;
+    }
+    button {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+      border: none;
+    }
+    .key {
+      min-height: 44px;
+      border-radius: 999px;
+      background: var(--card-background-color);
+      box-shadow: inset 0 0 0 1px var(--divider-color);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: transform 120ms ease;
+    }
+    .key:active {
+      transform: scale(0.96);
+    }
+    .key.text {
+      font-weight: 500;
+      font-size: 0.9em;
+    }
+    .key.active {
+      background: var(--primary-color);
+      color: var(--text-primary-color, #fff);
+      box-shadow: none;
+    }
+    .key.power.active {
+      background: var(--state-light-active-color, var(--primary-color));
+    }
+    .icon-btn {
+      background: none;
+      padding: 4px;
+      border-radius: 50%;
+    }
+    .swatch {
+      width: min(var(--clt-key), 100%);
+      aspect-ratio: 1;
+      border-radius: 50%;
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15);
+      transition: transform 120ms ease;
+    }
+    .swatch.selected {
+      box-shadow: 0 0 0 3px var(--card-background-color), 0 0 0 5px var(--primary-color);
+    }
+    .swatch:active {
+      transform: scale(0.94);
+    }
+    .level {
+      height: 4px;
+      border-radius: 2px;
+      background: var(--divider-color);
+      overflow: hidden;
+    }
+    .level-fill {
+      height: 100%;
+      background: var(--primary-color);
+      transition: width 200ms ease;
+    }
+    .sync {
+      display: grid;
+      gap: 8px;
+      padding: 12px;
+      margin-bottom: var(--clt-gap);
+      border-radius: 12px;
+      background: var(--secondary-background-color);
+    }
+    .sync label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      justify-content: space-between;
+    }
+    @media (max-width: 360px) {
+      :host {
+        --clt-gap: 8px;
+        --clt-key: 44px;
+      }
+      .bottom {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+  `;
+}
+```
+
+**Step 2: `src/index.ts`** (vorläufig nur die Fernbedienung, Task 20/21 ergänzen)
+
+```ts
+import { CltWortuhrRemoteCard } from "./remote-card";
+import { CARD_VERSION } from "./model";
+
+declare global {
+  interface Window {
+    customCards?: Array<Record<string, unknown>>;
+  }
+}
+
+function define(name: string, ctor: CustomElementConstructor): void {
+  if (!customElements.get(name)) customElements.define(name, ctor);
+}
+
+define("clt-wortuhr-remote-card", CltWortuhrRemoteCard);
+
+window.customCards = window.customCards || [];
+window.customCards.push({
+  type: "clt-wortuhr-remote-card",
+  name: "CLT Wortuhr – Fernbedienung",
+  description: "Alle Tasten der CLT-Fernbedienung mit Zustandsanzeige.",
+  preview: true,
+});
+
+console.info(`%c CLT-WORTUHR-CARDS %c ${CARD_VERSION} `, "background:#3949ab;color:#fff", "");
+```
+
+**Step 3: Bauen und prüfen**
+
+Run (in `frontend/`): `npm run lint; npm run build`
+Expected: keine TS-Fehler, Datei `custom_components/clt_wortuhr/www/clt-wortuhr-cards.js` entsteht.
+
+**Step 4: Commit**
+
+```bash
+git add frontend/package.json frontend/package-lock.json frontend/tsconfig.json frontend/rollup.config.mjs frontend/src custom_components/clt_wortuhr/www
+git commit -m "Add remote control card"
+```
+
+---
+
+### Task 20: Kachelkarte mit Popup
+
+**Files:**
+- Create: `frontend/src/tile-card.ts`
+- Modify: `frontend/src/index.ts`
+
+**Step 1: `src/tile-card.ts`**
+
+```ts
+import { LitElement, css, html, nothing } from "lit";
+import type { CardConfig, HomeAssistant } from "./types";
+import { colorOf, deviceName, findEntities, firstClockDevice, isAvailable, t } from "./model";
+import type { CltWortuhrRemoteCard } from "./remote-card";
+
+/** Full-screen overlay that hosts a remote card. Lives in document.body. */
+export class CltWortuhrDialog extends LitElement {
+  static properties = { hass: { attribute: false }, config: { attribute: false } };
+  hass?: HomeAssistant;
+  config?: CardConfig;
+
+  private _close = () => this.remove();
+
+  private _onKey = (ev: KeyboardEvent) => {
+    if (ev.key === "Escape") this._close();
+  };
+
+  connectedCallback(): void {
+    super.connectedCallback();
+    window.addEventListener("keydown", this._onKey);
+  }
+
+  disconnectedCallback(): void {
+    window.removeEventListener("keydown", this._onKey);
+    super.disconnectedCallback();
+  }
+
+  protected updated(): void {
+    const card = this.renderRoot.querySelector("clt-wortuhr-remote-card") as CltWortuhrRemoteCard | null;
+    if (card && this.config) {
+      card.setConfig({ ...this.config, type: "custom:clt-wortuhr-remote-card" });
+      card.hass = this.hass;
+    }
+  }
+
+  protected render() {
+    return html`
+      <div class="backdrop" @click=${this._close}></div>
+      <div class="sheet" role="dialog" aria-modal="true">
+        <button class="close" @click=${this._close} aria-label="close"><ha-icon icon="mdi:close"></ha-icon></button>
+        <clt-wortuhr-remote-card></clt-wortuhr-remote-card>
+      </div>
+    `;
+  }
+
+  static styles = css`
+    :host {
+      position: fixed;
+      inset: 0;
+      z-index: 9;
+      display: grid;
+      place-items: center;
+    }
+    .backdrop {
+      position: absolute;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.5);
+    }
+    .sheet {
+      position: relative;
+      width: min(440px, calc(100vw - 24px));
+      max-height: calc(100vh - 24px);
+      overflow: auto;
+      animation: rise 160ms ease-out;
+    }
+    .close {
+      position: absolute;
+      top: 8px;
+      right: 44px;
+      z-index: 1;
+      background: none;
+      border: none;
+      color: inherit;
+      cursor: pointer;
+    }
+    @keyframes rise {
+      from {
+        transform: translateY(12px);
+        opacity: 0;
+      }
+    }
+  `;
+}
+
+export class CltWortuhrTileCard extends LitElement {
+  static properties = { hass: { attribute: false }, _config: { state: true } };
+  hass?: HomeAssistant;
+  private _config?: CardConfig;
+  private _dialog?: CltWortuhrDialog;
+
+  static getConfigElement(): HTMLElement {
+    return document.createElement("clt-wortuhr-card-editor");
+  }
+
+  static getStubConfig(hass: HomeAssistant): Partial<CardConfig> {
+    return { device_id: firstClockDevice(hass) };
+  }
+
+  setConfig(config: CardConfig): void {
+    this._config = { show_time: true, ...config };
+  }
+
+  getCardSize(): number {
+    return 1;
+  }
+
+  getGridOptions() {
+    return { columns: 6, min_columns: 4, rows: 1, min_rows: 1 };
+  }
+
+  protected updated(): void {
+    if (this._dialog?.isConnected) this._dialog.hass = this.hass;
+  }
+
+  disconnectedCallback(): void {
+    this._dialog?.remove();
+    super.disconnectedCallback();
+  }
+
+  private _open(): void {
+    const dialog = document.createElement("clt-wortuhr-dialog") as CltWortuhrDialog;
+    dialog.hass = this.hass;
+    dialog.config = this._config;
+    document.body.appendChild(dialog);
+    this._dialog = dialog;
+  }
+
+  protected render() {
+    if (!this.hass || !this._config) return nothing;
+    if (!this._config.device_id) {
+      return html`<ha-card><div class="row">${t(this.hass, "choose_device")}</div></ha-card>`;
+    }
+    const ents = findEntities(this.hass, this._config.device_id);
+    const light = ents.light ? this.hass.states[ents.light] : undefined;
+    const on = light?.state === "on";
+    const available = isAvailable(light);
+    const color = colorOf(light);
+    const transition = ents.transition ? this.hass.states[ents.transition]?.state : "";
+    const level = light?.attributes.brightness_level;
+    const steps = light?.attributes.brightness_steps ?? 10;
+    const name = this._config.name || deviceName(this.hass, this._config.device_id);
+    const secondary = available
+      ? [transition ? transition[0].toUpperCase() + transition.slice(1) : "", level ? `${level}/${steps}` : ""]
+          .filter(Boolean)
+          .join(" · ")
+      : t(this.hass, "unavailable");
+
+    return html`
+      <ha-card>
+        <div class="row" @click=${this._open}>
+          <span class="icon ${on ? "on" : ""}" style=${on && color ? `background:${color.css}` : ""}>
+            <ha-icon icon="mdi:clock-digital"></ha-icon>
+          </span>
+          <span class="text">
+            <span class="primary">${name}</span>
+            <span class="secondary">${secondary}</span>
+          </span>
+          <button
+            class="power ${on ? "on" : ""}"
+            ?disabled=${!available}
+            @click=${(ev: Event) => {
+              ev.stopPropagation();
+              if (ents.light) this.hass!.callService("light", on ? "turn_off" : "turn_on", { entity_id: ents.light });
+            }}
+          >
+            <ha-icon icon="mdi:power"></ha-icon>
+          </button>
+        </div>
+      </ha-card>
+    `;
+  }
+
+  static styles = css`
+    ha-card {
+      height: 100%;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 12px;
+      cursor: pointer;
+      height: 100%;
+      box-sizing: border-box;
+    }
+    .icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: var(--secondary-background-color);
+      color: var(--secondary-text-color);
+      flex: none;
+    }
+    .icon.on {
+      color: rgba(0, 0, 0, 0.7);
+    }
+    .text {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+    }
+    .primary {
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .secondary {
+      font-size: 0.85em;
+      color: var(--secondary-text-color);
+    }
+    .power {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      border: none;
+      cursor: pointer;
+      background: var(--secondary-background-color);
+      color: var(--secondary-text-color);
+    }
+    .power.on {
+      background: var(--primary-color);
+      color: var(--text-primary-color, #fff);
+    }
+    .power:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+  `;
+}
+```
+
+**Step 2: `src/index.ts` erweitern**
+
+```ts
+import { CltWortuhrDialog, CltWortuhrTileCard } from "./tile-card";
+
+define("clt-wortuhr-dialog", CltWortuhrDialog);
+define("clt-wortuhr-tile-card", CltWortuhrTileCard);
+
+window.customCards.push({
+  type: "clt-wortuhr-tile-card",
+  name: "CLT Wortuhr – Kachel",
+  description: "Kompakte Kachel mit Ein/Aus. Tippen öffnet die Fernbedienung.",
+  preview: true,
+});
+```
+
+**Step 3: Bauen**
+
+Run (in `frontend/`): `npm run lint; npm run build`
+Expected: keine Fehler
+
+**Step 4: Commit**
+
+```bash
+git add frontend/src custom_components/clt_wortuhr/www
+git commit -m "Add tile card with remote popup"
+```
+
+---
+
+### Task 21: Karteneditor
+
+**Files:**
+- Create: `frontend/src/editor.ts`
+- Modify: `frontend/src/index.ts`
+
+**Step 1: `src/editor.ts`**
+
+```ts
+import { LitElement, html, nothing } from "lit";
+import type { CardConfig, HomeAssistant } from "./types";
+import { DOMAIN, t } from "./model";
+
+/** Shared visual editor for both cards, built on HA's ha-form. */
+export class CltWortuhrCardEditor extends LitElement {
+  static properties = { hass: { attribute: false }, _config: { state: true } };
+  hass?: HomeAssistant;
+  private _config?: CardConfig;
+
+  setConfig(config: CardConfig): void {
+    this._config = config;
+  }
+
+  private get _schema() {
+    const schema: Array<Record<string, unknown>> = [
+      { name: "device_id", required: true, selector: { device: { integration: DOMAIN } } },
+      { name: "name", selector: { text: {} } },
+    ];
+    if (this._config?.type?.includes("remote")) {
+      schema.push({ name: "show_time", selector: { boolean: {} } });
+    }
+    return schema;
+  }
+
+  private _label = (field: { name: string }) =>
+    t(this.hass, field.name === "device_id" ? "device" : field.name);
+
+  private _changed(ev: CustomEvent): void {
+    this._config = ev.detail.value as CardConfig;
+    this.dispatchEvent(new CustomEvent("config-changed", { detail: { config: this._config }, bubbles: true, composed: true }));
+  }
+
+  protected render() {
+    if (!this.hass || !this._config) return nothing;
+    return html`<ha-form
+      .hass=${this.hass}
+      .data=${this._config}
+      .schema=${this._schema}
+      .computeLabel=${this._label}
+      @value-changed=${this._changed}
+    ></ha-form>`;
+  }
+}
+```
+
+**Step 2: `src/index.ts` erweitern**
+
+```ts
+import { CltWortuhrCardEditor } from "./editor";
+
+define("clt-wortuhr-card-editor", CltWortuhrCardEditor);
+```
+
+**Step 3: Bauen** → `npm run lint; npm run build`, keine Fehler
+
+**Step 4: Commit**
+
+```bash
+git add frontend/src custom_components/clt_wortuhr/www
+git commit -m "Add visual card editor"
+```
+
+---
+
+### Task 22: Karten aus der Integration ausliefern
+
+**Files:**
+- Create: `custom_components/clt_wortuhr/frontend.py`
+- Modify: `custom_components/clt_wortuhr/__init__.py`
+- Test: `tests/ha/test_frontend.py`
+
+**Step 1: Failing Test schreiben**
+
+```python
+"""The card bundle must ship with the integration."""
+
+from pathlib import Path
+
+from custom_components.clt_wortuhr.const import FRONTEND_FILE
+
+WWW = Path(__file__).parents[2] / "custom_components" / "clt_wortuhr" / "www"
+
+
+def test_bundle_exists_and_defines_cards() -> None:
+    bundle = (WWW / FRONTEND_FILE).read_text(encoding="utf-8")
+    assert "clt-wortuhr-remote-card" in bundle
+    assert "clt-wortuhr-tile-card" in bundle
+    assert "clt-wortuhr-card-editor" in bundle
+
+
+async def test_setup_without_frontend_does_not_fail(hass, setup_entry) -> None:
+    assert setup_entry.state.name == "LOADED"
+```
+
+**Step 2: Test laufen lassen** → der erste Test PASS (Bundle aus Task 19–21), der zweite PASS.
+Die Tests sichern ab, dass das Bundle eingecheckt bleibt und `async_setup` ohne geladenes `frontend` nicht scheitert.
+
+**Step 3: `frontend.py`**
+
+```python
+"""Serve and register the dashboard card bundle."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from homeassistant.core import HomeAssistant
+from homeassistant.loader import async_get_integration
+
+from .const import DOMAIN, FRONTEND_FILE, FRONTEND_URL
+
+
+async def async_register_frontend(hass: HomeAssistant) -> None:
+    """Expose www/ and add the bundle to every dashboard."""
+    if hass.http is None or "frontend" not in hass.config.components:
+        return
+    from homeassistant.components.frontend import add_extra_js_url
+    from homeassistant.components.http import StaticPathConfig
+
+    integration = await async_get_integration(hass, DOMAIN)
+    path = Path(__file__).parent / "www" / FRONTEND_FILE
+    await hass.http.async_register_static_paths([StaticPathConfig(FRONTEND_URL, str(path), True)])
+    add_extra_js_url(hass, f"{FRONTEND_URL}?v={integration.version}")
+```
+
+**Step 4: `__init__.py` – `async_setup` ergänzen**
+
+```python
+from .frontend import async_register_frontend
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up services and frontend once for all clocks."""
+    async_register_services(hass)
+    await async_register_frontend(hass)
+    return True
+```
+
+**Step 5: Gesamtlauf**
+
+Run: `.\tools\run-tests.ps1 -q`
+Expected: alle PASS
+
+**Step 6: Commit**
+
+```bash
+git add custom_components/clt_wortuhr tests/ha/test_frontend.py
+git commit -m "Serve card bundle from the integration"
+```
+
+---
+
+# Phase 4: HACS, CI, Abnahme
+
+### Task 23: HACS-Metadaten und README
+
+**Files:**
+- Create: `hacs.json`
+- Create: `README.md`
+
+**Step 1: `hacs.json`**
+
+```json
+{
+  "name": "CLT Wortuhr",
+  "homeassistant": "2025.2.0",
+  "render_readme": true
+}
+```
+
+**Step 2: README schreiben** (stop-slop-Skill anwenden, Deutsch). Inhalt:
+1. Wozu: Steuerung von CLT-Wortuhren mit BT15-Modul, ersetzt die CLTRemote-App.
+2. Voraussetzungen: Bluetooth-Adapter am HA-Host, HA ≥ 2025.2.
+3. Installation über HACS als benutzerdefiniertes Repository (Kategorie Integration).
+4. Einrichtung: automatische Erkennung, Identifizieren, Anfangszustand.
+5. Entitäten (Tabelle aus dem Design).
+6. **Angenommener Zustand**: was das bedeutet, wann er falsch wird (IR-Fernbedienung, Stromausfall),
+   wie man ihn korrigiert (Karte → ⋯ oder Service `clt_wortuhr.set_assumed_state`).
+7. Optionen (Helligkeitsstufen, Pause, Verbindung halten).
+8. Karten: YAML-Beispiele
+
+```yaml
+type: custom:clt-wortuhr-remote-card
+device_id: <Geräte-ID>
+show_time: true
+```
+
+```yaml
+type: custom:clt-wortuhr-tile-card
+device_id: <Geräte-ID>
+```
+
+9. Testskript `tools/clt_probe.py` für Fehlersuche.
+10. Entwicklung: `.\tools\run-tests.ps1`, `npm run build` in `frontend/`.
+
+**Step 3: Commit**
+
+```bash
+git add hacs.json README.md
+git commit -m "Add HACS metadata and README"
+```
+
+---
+
+### Task 24: GitHub Actions
+
+**Files:**
+- Create: `.github/workflows/validate.yml`
+- Create: `.github/workflows/tests.yml`
+- Create: `.github/workflows/frontend.yml`
+
+**Step 1: `validate.yml`**
+
+```yaml
+name: Validate
+on:
+  push:
+  pull_request:
+jobs:
+  hassfest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: home-assistant/actions/hassfest@master
+  hacs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: hacs/action@main
+        with:
+          category: integration
+```
+
+**Step 2: `tests.yml`**
+
+```yaml
+name: Tests
+on:
+  push:
+  pull_request:
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - run: uv run pytest -q
+```
+
+**Step 3: `frontend.yml`**
+
+```yaml
+name: Frontend
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - name: Bundle is up to date
+        run: git diff --exit-code ../custom_components/clt_wortuhr/www/
+```
+
+**Step 4: Commit und Push, Ergebnis prüfen**
+
+```bash
+git add .github
+git commit -m "Add CI for hassfest, HACS, tests and frontend build"
+git push
+```
+
+Run: `gh run list --limit 5`
+Expected: alle drei Workflows grün. Meldet hassfest Fehler (z. B. Schlüsselreihenfolge im Manifest,
+fehlende Übersetzungen), beheben und erneut pushen. Das Repository ist privat: die HACS-Action kann
+dort an Prüfungen scheitern, die nur öffentliche Repos betreffen (Beschreibung, Topics). Das ist bis zu
+einer Veröffentlichung tolerierbar und wird in der Abschlussmeldung erwähnt.
+
+---
+
+### Task 25: Abnahme in Home Assistant
+
+Keine Codeänderung, sondern ein manueller Test an der echten Uhr. Ergebnis in `docs/hardware-test.md`
+unter einem neuen Abschnitt „Abnahme Integration“ festhalten.
+
+**Step 1:** In HACS das Repository als benutzerdefiniertes Repository (Integration) hinzufügen, installieren,
+HA neu starten.
+
+**Step 2:** Prüfen:
+- [ ] Die Uhr wird automatisch erkannt („Neues Gerät gefunden: BT15…“)
+- [ ] Identifizieren lässt die richtige Uhr blinken
+- [ ] Entitäten erscheinen, Rohtasten sind deaktiviert
+- [ ] Ein/Aus, alle 7 Farben, Regenbogen, 4 Übergänge, LDR, Sekunden funktionieren
+- [ ] Helligkeit 10 %, 50 %, 100 % landen auf der erwarteten Stufe
+- [ ] Uhr vom Strom trennen → Entitäten werden innerhalb ~1 min `unavailable`; wieder einstecken → verfügbar
+- [ ] HA-Neustart: Zustand bleibt erhalten
+- [ ] Beide Karten im Kartenauswahl-Dialog sichtbar, visueller Editor funktioniert
+- [ ] Kachel öffnet die Fernbedienung, Escape und Klick daneben schließen sie
+- [ ] „Zustand abgleichen“ korrigiert den Zustand, ohne dass die Uhr reagiert
+- [ ] Diagnose-Download enthält keine MAC-Adresse
+
+**Step 3:** Gefundene Fehler mit `superpowers:systematic-debugging` beheben, jeweils mit Regressionstest.
+
+**Step 4:** Version taggen
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
