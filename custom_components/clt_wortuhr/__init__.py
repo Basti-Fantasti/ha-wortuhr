@@ -1,0 +1,1 @@
+"""CLT word clock integration."""

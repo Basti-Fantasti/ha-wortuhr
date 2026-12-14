@@ -1,1 +1,6 @@
 resource/
+.venv/
+.venv-linux/
+__pycache__/
+.pytest_cache/
+node_modules/
