@@ -26,8 +26,10 @@ Quelle: dekompilierte APK (`com.bracci.cltremote_v1_1`, `UartService`,
 - Service `0000ffe0-0000-1000-8000-00805f9b34fb`.
 - Characteristic `0000ffe1-0000-1000-8000-00805f9b34fb` für Schreiben und Notify.
 - Kein Pairing, keine PIN, keine Verschlüsselung.
-- Gerätename laut Anleitung `BT15xxx` (Beispiel `BT150095`). Die App filtert
-  beim Scan nicht nach Namen.
+- Gerätename laut Anleitung `BT15xxx` (Beispiel `BT150095`). Eine echte Uhr
+  meldet sich als `BT22191\r\n`: andere Ziffern, mit Zeilenumbruch am Ende.
+  Erkannt wird daher `BT` + Ziffer, der Name wird vor der Anzeige getrimmt. Die
+  Uhr bewirbt den Service `FFE0`. Die App filtert beim Scan nicht nach Namen.
 
 ### Befehle
 
@@ -69,7 +71,7 @@ Assistant kann den Zustand nur annehmen.
 | Abbildung | `light` mit angenommenem Zustand plus rohe Tasten |
 | Helligkeit | Stufenzahl konfigurierbar, absolutes Setzen über Minimum |
 | Karten | Fernbedienungskarte und kompakte Kachel |
-| Erkennung | `local_name: "BT15*"` |
+| Erkennung | `local_name` `BT0*` … `BT9*` plus Service `FFE0` |
 | Repository-Aufbau | Ein Repo, Integration registriert die Karten selbst |
 
 Verworfen: zwei Repositories (Integration + Dashboard-Plugin), weil zwei
@@ -83,7 +85,7 @@ Domain `clt_wortuhr`, Anzeigename „CLT Wortuhr“.
 ```
 custom_components/clt_wortuhr/
   __init__.py        Setup, Frontend-Registrierung, Plattformen laden
-  manifest.json      bluetooth-Matcher local_name "BT15*", deps: bluetooth_adapters
+  manifest.json      bluetooth-Matcher BT0* … BT9* + FFE0, deps: bluetooth_adapters
   const.py           UUIDs, Befehlstabelle (Enum Command -> Code)
   protocol.py        reine Funktionen: Command -> b"16769055\n" (ohne HA, testbar)
   client.py          CltClient: Verbindung, Sende-Queue, Reconnect
@@ -141,10 +143,13 @@ Normal/Fade/Matrix/Slide sind Übergangsanimationen und bekommen ein eigenes
 
 ## 3. Einrichtung und Optionen
 
-- **Discovery:** `"bluetooth": [{"local_name": "BT15*", "connectable": true}]`.
+- **Discovery:** zehn Matcher `{"local_name": "BT<Ziffer>*", "service_uuid": FFE0,
+  "connectable": true}`. HA verlangt drei feste Zeichen am Anfang, `BT*` ist
+  nicht erlaubt.
   Schritt `bluetooth_confirm` zeigt Name, MAC und RSSI und bietet
   „Identifizieren“: verbinden, 4 × Ein/Aus mit je 1 s Pause, trennen.
-- **Manuell:** Liste aller sichtbaren, noch nicht eingerichteten `BT15*`-Geräte.
+- **Manuell:** Liste aller sichtbaren, noch nicht eingerichteten Geräte mit
+  Namen `BT` + Ziffer.
   Ohne Treffer ein Hinweis und „Erneut suchen“. Keine freie MAC-Eingabe.
 - `unique_id` ist die MAC-Adresse.
 - **Anfangszustand:** Letzter Schritt fragt ab, ob die Uhr an ist, ob der LDR

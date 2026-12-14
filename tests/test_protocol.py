@@ -7,6 +7,7 @@ from custom_components.clt_wortuhr.protocol import (
     Command,
     brightness_to_level,
     encode,
+    is_clock_name,
     level_to_brightness,
     nearest_color,
     parse_command,
@@ -68,3 +69,13 @@ def test_level_to_brightness_round_trip() -> None:
     for steps in (4, 10, 16):
         for level in range(1, steps + 1):
             assert brightness_to_level(level_to_brightness(level, steps), steps) == level
+
+
+@pytest.mark.parametrize("name", ["BT150095", "BT22191", "BT22191\r\n", "BT0"])
+def test_is_clock_name_accepts_bt_with_digits(name: str) -> None:
+    assert is_clock_name(name)
+
+
+@pytest.mark.parametrize("name", ["", "BT", "BTspeaker", "bt22191", "XBT15", "HMSoft"])
+def test_is_clock_name_rejects_others(name: str) -> None:
+    assert not is_clock_name(name)

@@ -60,8 +60,8 @@ async def cmd_scan(args: argparse.Namespace) -> None:
     log(f"Scanning for {args.timeout}s ...")
     found = await BleakScanner.discover(timeout=args.timeout, return_adv=True)
     for device, adv in sorted(found.values(), key=lambda item: item[1].rssi, reverse=True):
-        name = adv.local_name or device.name or ""
-        is_clock = name.startswith(P.NAME_PREFIX)
+        name = (adv.local_name or device.name or "").strip()
+        is_clock = P.is_clock_name(name)
         if not is_clock and not args.all:
             continue
         marker = "CLT" if is_clock else "   "

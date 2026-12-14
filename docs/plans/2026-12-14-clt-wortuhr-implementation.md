@@ -2,7 +2,7 @@
 
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
 
-**Goal:** HACS-Integration `clt_wortuhr`, die CLT-Wortuhren über ihr BLE-Modul (`BT15xxx`) steuert, mit
+**Goal:** HACS-Integration `clt_wortuhr`, die CLT-Wortuhren über ihr BLE-Modul (`BT` + Ziffern, z. B. `BT22191`) steuert, mit
 Fernbedienungs- und Kachelkarte. Zuerst entsteht ein Testskript, mit dem die offenen Hardwarefragen an
 einer echten Uhr geklärt werden.
 
@@ -160,6 +160,7 @@ from custom_components.clt_wortuhr.protocol import (
     Command,
     brightness_to_level,
     encode,
+    is_clock_name,
     level_to_brightness,
     nearest_color,
     parse_command,
@@ -221,6 +222,16 @@ def test_level_to_brightness_round_trip() -> None:
     for steps in (4, 10, 16):
         for level in range(1, steps + 1):
             assert brightness_to_level(level_to_brightness(level, steps), steps) == level
+
+
+@pytest.mark.parametrize("name", ["BT150095", "BT22191", "BT22191\r\n", "BT0"])
+def test_is_clock_name_accepts_bt_with_digits(name: str) -> None:
+    assert is_clock_name(name)
+
+
+@pytest.mark.parametrize("name", ["", "BT", "BTspeaker", "bt22191", "XBT15", "HMSoft"])
+def test_is_clock_name_rejects_others(name: str) -> None:
+    assert not is_clock_name(name)
 ```
 
 **Step 2: Test laufen lassen, er muss fehlschlagen**
@@ -243,11 +254,15 @@ tools/clt_probe.py loads it directly by file path.
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 
 SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb"
 CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
-NAME_PREFIX = "BT15"
+# Modules advertise as "BT" followed by digits: BT150095 in the manual,
+# BT22191 on a real clock. Home Assistant needs three fixed leading
+# characters per matcher, hence one manifest matcher per digit (BT0* .. BT9*).
+NAME_PATTERN = re.compile(r"BT\d")
 
 WHITE_SATURATION_LIMIT = 25.0
 
@@ -337,6 +352,11 @@ def brightness_to_level(brightness: int, steps: int) -> int:
 def level_to_brightness(level: int, steps: int) -> int:
     """Map a clock level (1..steps) to HA brightness (1-255)."""
     return max(1, round(level / steps * 255))
+
+
+def is_clock_name(name: str) -> bool:
+    """Return True if an advertised name looks like a CLT Bluetooth module."""
+    return NAME_PATTERN.match(name) is not None
 ```
 
 **Step 4: Test laufen lassen**
@@ -424,8 +444,8 @@ async def cmd_scan(args: argparse.Namespace) -> None:
     log(f"Scanning for {args.timeout}s ...")
     found = await BleakScanner.discover(timeout=args.timeout, return_adv=True)
     for device, adv in sorted(found.values(), key=lambda item: item[1].rssi, reverse=True):
-        name = adv.local_name or device.name or ""
-        is_clock = name.startswith(P.NAME_PREFIX)
+        name = (adv.local_name or device.name or "").strip()
+        is_clock = P.is_clock_name(name)
         if not is_clock and not args.all:
             continue
         marker = "CLT" if is_clock else "   "
@@ -1421,7 +1441,18 @@ git commit -m "Cover reconnect and advertisement poke in client tests"
   "domain": "clt_wortuhr",
   "name": "CLT Wortuhr",
   "after_dependencies": ["frontend", "http"],
-  "bluetooth": [{ "local_name": "BT15*", "connectable": true }],
+  "bluetooth": [
+    { "local_name": "BT0*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT1*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT2*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT3*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT4*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT5*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT6*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT7*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT8*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT9*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true }
+  ],
   "codeowners": ["@Basti-Fantasti"],
   "config_flow": true,
   "dependencies": ["bluetooth_adapters"],
@@ -1445,7 +1476,7 @@ from typing import Final
 
 DOMAIN: Final = "clt_wortuhr"
 MANUFACTURER: Final = "leuchtbildshop.de"
-MODEL: Final = "CLT Wortuhr (BT15)"
+MODEL: Final = "CLT Wortuhr"
 
 CONF_BRIGHTNESS_STEPS: Final = "brightness_steps"
 CONF_COMMAND_DELAY_MS: Final = "command_delay_ms"
@@ -1758,10 +1789,10 @@ from custom_components.clt_wortuhr.const import (
     CONF_INITIAL_SECONDS,
     DOMAIN,
 )
-from custom_components.clt_wortuhr.protocol import Command
+from custom_components.clt_wortuhr.protocol import SERVICE_UUID, Command
 
 ADDRESS = "AA:BB:CC:DD:EE:01"
-NAME = "BT150095"
+NAME = "BT22191"
 
 
 def make_service_info(address: str = ADDRESS, name: str = NAME) -> BluetoothServiceInfoBleak:
@@ -1774,7 +1805,7 @@ def make_service_info(address: str = ADDRESS, name: str = NAME) -> BluetoothServ
         local_name=name,
         manufacturer_data={},
         service_data={},
-        service_uuids=[],
+        service_uuids=[SERVICE_UUID],
         tx_power=None,
         rssi=-60,
         platform_data=(),
@@ -3009,6 +3040,14 @@ async def _finish(hass: HomeAssistant, flow_id: str) -> dict:
     )
 
 
+async def test_bluetooth_discovery_strips_line_break(hass: HomeAssistant) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info(name=NAME + "\r\n")
+    )
+    result = await _finish(hass, result["flow_id"])
+    assert result["title"] == NAME
+
+
 async def test_bluetooth_discovery(hass: HomeAssistant) -> None:
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
@@ -3133,7 +3172,7 @@ from .const import (
     IDENTIFY_DELAY,
     IDENTIFY_TOGGLES,
 )
-from .protocol import NAME_PREFIX, Command
+from .protocol import Command, is_clock_name
 
 
 async def async_identify(hass: HomeAssistant, address: str, name: str) -> None:
@@ -3150,6 +3189,11 @@ async def async_identify(hass: HomeAssistant, address: str, name: str) -> None:
         await client.send([Command.POWER] * IDENTIFY_TOGGLES)
     finally:
         await client.stop()
+
+
+def _display_name(info: BluetoothServiceInfoBleak) -> str:
+    """Advertised name without the CR/LF some modules append (BT22191\r\n)."""
+    return (info.name or "").strip()
 
 
 class CltConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -3170,7 +3214,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(discovery_info.address)
         self._abort_if_unique_id_configured()
         self._discovery = discovery_info
-        self.context["title_placeholders"] = {"name": discovery_info.name}
+        self.context["title_placeholders"] = {"name": _display_name(discovery_info)}
         return await self.async_step_bluetooth_confirm()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -3183,13 +3227,14 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
 
         configured = self._async_current_ids(include_ignore=False)
         for info in async_discovered_service_info(self.hass, connectable=True):
-            if info.address in configured or not (info.name or "").startswith(NAME_PREFIX):
+            if info.address in configured or not is_clock_name(info.name or ""):
                 continue
             self._candidates[info.address] = info
         if not self._candidates:
             return self.async_abort(reason="no_devices_found")
         choices = {
-            address: f"{info.name} ({address}, {info.rssi} dBm)" for address, info in self._candidates.items()
+            address: f"{_display_name(info)} ({address}, {info.rssi} dBm)"
+            for address, info in self._candidates.items()
         }
         return self.async_show_form(
             step_id="user", data_schema=vol.Schema({vol.Required(CONF_ADDRESS): vol.In(choices)})
@@ -3201,7 +3246,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="bluetooth_confirm",
             menu_options=["identify", "initial_state"],
             description_placeholders={
-                "name": self._discovery.name,
+                "name": _display_name(self._discovery),
                 "address": self._discovery.address,
                 "rssi": str(self._discovery.rssi),
             },
@@ -3213,7 +3258,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self.async_step_bluetooth_confirm()
         errors: dict[str, str] = {}
         try:
-            await async_identify(self.hass, self._discovery.address, self._discovery.name)
+            await async_identify(self.hass, self._discovery.address, _display_name(self._discovery))
         except (CltConnectionError, asyncio.TimeoutError):
             errors["base"] = "cannot_connect"
         return self.async_show_form(step_id="identify", data_schema=vol.Schema({}), errors=errors)
@@ -3222,7 +3267,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
         assert self._discovery is not None
         if user_input is not None:
             return self.async_create_entry(
-                title=self._discovery.name,
+                title=_display_name(self._discovery),
                 data={CONF_ADDRESS: self._discovery.address, **user_input},
             )
         return self.async_show_form(
@@ -4483,7 +4528,7 @@ git commit -m "Serve card bundle from the integration"
 ```
 
 **Step 2: README schreiben** (stop-slop-Skill anwenden, Deutsch). Inhalt:
-1. Wozu: Steuerung von CLT-Wortuhren mit BT15-Modul, ersetzt die CLTRemote-App.
+1. Wozu: Steuerung von CLT-Wortuhren mit Bluetooth-Modul, ersetzt die CLTRemote-App.
 2. Voraussetzungen: Bluetooth-Adapter am HA-Host, HA ≥ 2025.2.
 3. Installation über HACS als benutzerdefiniertes Repository (Kategorie Integration).
 4. Einrichtung: automatische Erkennung, Identifizieren, Anfangszustand.
@@ -4613,7 +4658,7 @@ unter einem neuen Abschnitt „Abnahme Integration“ festhalten.
 HA neu starten.
 
 **Step 2:** Prüfen:
-- [ ] Die Uhr wird automatisch erkannt („Neues Gerät gefunden: BT15…“)
+- [ ] Die Uhr wird automatisch erkannt („Neues Gerät gefunden: BT22191“)
 - [ ] Identifizieren lässt die richtige Uhr blinken
 - [ ] Entitäten erscheinen, Rohtasten sind deaktiviert
 - [ ] Ein/Aus, alle 7 Farben, Regenbogen, 4 Übergänge, LDR, Sekunden funktionieren

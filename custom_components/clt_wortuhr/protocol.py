@@ -10,11 +10,15 @@ tools/clt_probe.py loads it directly by file path.
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 
 SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb"
 CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
-NAME_PREFIX = "BT15"
+# Modules advertise as "BT" followed by digits: BT150095 in the manual,
+# BT22191 on a real clock. Home Assistant needs three fixed leading
+# characters per matcher, hence one manifest matcher per digit (BT0* .. BT9*).
+NAME_PATTERN = re.compile(r"BT\d")
 
 WHITE_SATURATION_LIMIT = 25.0
 
@@ -104,3 +108,8 @@ def brightness_to_level(brightness: int, steps: int) -> int:
 def level_to_brightness(level: int, steps: int) -> int:
     """Map a clock level (1..steps) to HA brightness (1-255)."""
     return max(1, round(level / steps * 255))
+
+
+def is_clock_name(name: str) -> bool:
+    """Return True if an advertised name looks like a CLT Bluetooth module."""
+    return NAME_PATTERN.match(name) is not None
