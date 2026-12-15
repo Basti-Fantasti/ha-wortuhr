@@ -11,7 +11,12 @@ from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.clt_wortuhr.const import CONF_COMMAND_DELAY_MS, CONF_KEEP_CONNECTED, DOMAIN
+from custom_components.clt_wortuhr.const import (
+    CONF_BRIGHTNESS_STEPS,
+    CONF_COMMAND_DELAY_MS,
+    CONF_KEEP_CONNECTED,
+    DOMAIN,
+)
 from custom_components.clt_wortuhr.coordinator import CltDevice
 from custom_components.clt_wortuhr.entity import CltEntity
 from custom_components.clt_wortuhr.protocol import Command
@@ -191,6 +196,27 @@ async def test_options_reach_the_client(hass: HomeAssistant, fake_clients: list[
     await _setup(hass, {CONF_COMMAND_DELAY_MS: 200, CONF_KEEP_CONNECTED: False})
     assert fake_clients[0].command_delay == 0.2
     assert fake_clients[0].keep_connected is False
+
+
+async def test_options_flow_reloads_with_new_options(
+    hass: HomeAssistant, fake_clients: list[FakeClient]
+) -> None:
+    entry = await _setup(hass, {})
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1):
+        await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {CONF_BRIGHTNESS_STEPS: 16, CONF_COMMAND_DELAY_MS: 300, CONF_KEEP_CONNECTED: False},
+        )
+        await hass.async_block_till_done()
+    assert fake_clients[0].stopped
+    client = fake_clients[-1]
+    assert client is not fake_clients[0]
+    assert client.command_delay == 0.3
+    assert client.keep_connected is False
+    # NumberSelector returns floats; the level planning needs an int.
+    assert entry.runtime_data.steps == 16
+    assert isinstance(entry.runtime_data.steps, int)
 
 
 async def test_availability_follows_the_connection(

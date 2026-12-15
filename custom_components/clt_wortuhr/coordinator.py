@@ -55,7 +55,8 @@ class CltDevice:
         self.entry = entry
         self.address: str = entry.data[CONF_ADDRESS]
         self.name: str = entry.title
-        self.steps: int = entry.options.get(CONF_BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_STEPS)
+        # The options flow stores numbers as float (NumberSelector).
+        self.steps: int = int(entry.options.get(CONF_BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_STEPS))
         self.keep_connected: bool = entry.options.get(CONF_KEEP_CONNECTED, DEFAULT_KEEP_CONNECTED)
         self.rssi: int | None = None
         self.state = ClockState(

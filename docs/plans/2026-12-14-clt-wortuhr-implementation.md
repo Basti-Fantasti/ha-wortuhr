@@ -5180,14 +5180,18 @@ git commit -m "Add set_assumed_state service"
 
 **Files:**
 - Create: `custom_components/clt_wortuhr/config_flow.py`
+- Modify: `custom_components/clt_wortuhr/coordinator.py` (`steps` als `int`)
 - Test: `tests/ha/test_config_flow.py`
+- Modify: `tests/ha/test_coordinator.py` (Options wirken nach dem Reload)
 
 **Step 1: Failing Test schreiben**
+
+`tests/ha/test_config_flow.py`:
 
 ```python
 """Tests for the config and options flow."""
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -5196,6 +5200,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.clt_wortuhr.client import CltConnectionError
+from custom_components.clt_wortuhr.config_flow import async_identify
 from custom_components.clt_wortuhr.const import (
     CONF_BRIGHTNESS_STEPS,
     CONF_COMMAND_DELAY_MS,
@@ -5204,11 +5210,15 @@ from custom_components.clt_wortuhr.const import (
     CONF_INITIAL_REGION,
     CONF_KEEP_CONNECTED,
     DOMAIN,
+    IDENTIFY_DELAY,
+    IDENTIFY_TOGGLES,
 )
+from custom_components.clt_wortuhr.protocol import Command
 
 from .conftest import ADDRESS, NAME, make_service_info
 
 FLOW = "custom_components.clt_wortuhr.config_flow"
+OTHER = "AA:BB:CC:DD:EE:02"
 
 
 @pytest.fixture(autouse=True)
@@ -5229,6 +5239,9 @@ async def test_bluetooth_discovery_strips_line_break(hass: HomeAssistant) -> Non
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info(name=NAME + "\r\n")
     )
+    assert result["description_placeholders"]["name"] == NAME
+    (progress,) = hass.config_entries.flow.async_progress()
+    assert progress["context"]["title_placeholders"] == {"name": NAME}
     result = await _finish(hass, result["flow_id"])
     assert result["title"] == NAME
 
@@ -5251,13 +5264,29 @@ async def test_bluetooth_discovery(hass: HomeAssistant) -> None:
     assert result["result"].unique_id == ADDRESS
 
 
-async def test_identify_returns_to_menu(hass: HomeAssistant) -> None:
+async def test_initial_state_defaults(hass: HomeAssistant) -> None:
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
     )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "initial_state"}
+    )
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["data"] == {
+        "address": ADDRESS,
+        CONF_INITIAL_POWER: True,
+        CONF_INITIAL_LDR: False,
+        CONF_INITIAL_REGION: "DE",
+    }
+
+
+async def test_identify_returns_to_menu(hass: HomeAssistant) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info(name=NAME + "\r\n")
+    )
     with patch(f"{FLOW}.async_identify", AsyncMock()) as identify:
         result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "identify"})
-    identify.assert_awaited_once()
+    identify.assert_awaited_once_with(hass, ADDRESS, NAME)
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {}
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
@@ -5265,14 +5294,45 @@ async def test_identify_returns_to_menu(hass: HomeAssistant) -> None:
 
 
 async def test_identify_failure_shows_error(hass: HomeAssistant) -> None:
-    from custom_components.clt_wortuhr.client import CltConnectionError
-
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
     )
     with patch(f"{FLOW}.async_identify", AsyncMock(side_effect=CltConnectionError("x"))):
         result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "identify"})
     assert result["errors"] == {"base": "cannot_connect"}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.MENU
+    result = await _finish(hass, result["flow_id"])
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+def _mock_client() -> MagicMock:
+    client = MagicMock()
+    client.start = AsyncMock()
+    client.send = AsyncMock(return_value=True)
+    client.stop = AsyncMock()
+    return client
+
+
+async def test_async_identify_toggles_power(hass: HomeAssistant) -> None:
+    client = _mock_client()
+    with patch(f"{FLOW}.CltClient", return_value=client) as factory:
+        await async_identify(hass, ADDRESS, NAME)
+    args, kwargs = factory.call_args
+    assert args[0] == NAME
+    assert kwargs["command_delay"] == IDENTIFY_DELAY
+    assert kwargs["keep_connected"] is False
+    client.start.assert_awaited_once()
+    client.send.assert_awaited_once_with([Command.POWER] * IDENTIFY_TOGGLES)
+    client.stop.assert_awaited_once()
+
+
+async def test_async_identify_stops_client_on_error(hass: HomeAssistant) -> None:
+    client = _mock_client()
+    client.send.side_effect = CltConnectionError("not in range")
+    with patch(f"{FLOW}.CltClient", return_value=client), pytest.raises(CltConnectionError):
+        await async_identify(hass, ADDRESS, NAME)
+    client.stop.assert_awaited_once()
 
 
 async def test_user_flow_lists_clocks(hass: HomeAssistant) -> None:
@@ -5284,6 +5344,23 @@ async def test_user_flow_lists_clocks(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.MENU
     result = await _finish(hass, result["flow_id"])
     assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_user_flow_skips_configured_and_foreign_devices(hass: HomeAssistant) -> None:
+    MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS}).add_to_hass(hass)
+    infos = [
+        make_service_info(),
+        make_service_info(address=OTHER, name="BT22192\r\n"),
+        make_service_info(address="AA:BB:CC:DD:EE:99", name="SomeLamp"),
+    ]
+    with patch(f"{FLOW}.async_discovered_service_info", return_value=infos):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    choices = result["data_schema"].schema["address"].container
+    assert choices == {OTHER: f"BT22192 ({OTHER}, -60 dBm)"}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"address": OTHER})
+    result = await _finish(hass, result["flow_id"])
+    assert result["title"] == "BT22192"
+    assert result["result"].unique_id == OTHER
 
 
 async def test_user_flow_no_devices(hass: HomeAssistant) -> None:
@@ -5319,6 +5396,8 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     "options",
     [
         {CONF_BRIGHTNESS_STEPS: 2, CONF_COMMAND_DELAY_MS: 150, CONF_KEEP_CONNECTED: True},
+        {CONF_BRIGHTNESS_STEPS: 65, CONF_COMMAND_DELAY_MS: 150, CONF_KEEP_CONNECTED: True},
+        {CONF_BRIGHTNESS_STEPS: 10, CONF_COMMAND_DELAY_MS: 50, CONF_KEEP_CONNECTED: True},
         {CONF_BRIGHTNESS_STEPS: 10, CONF_COMMAND_DELAY_MS: 1500, CONF_KEEP_CONNECTED: True},
     ],
 )
@@ -5330,10 +5409,40 @@ async def test_options_flow_rejects_out_of_range(hass: HomeAssistant, options: d
         await hass.config_entries.options.async_configure(result["flow_id"], options)
 ```
 
+In `tests/ha/test_coordinator.py` `CONF_BRIGHTNESS_STEPS` mit importieren und nach
+`test_options_reach_the_client` ergänzen:
+
+```python
+async def test_options_flow_reloads_with_new_options(
+    hass: HomeAssistant, fake_clients: list[FakeClient]
+) -> None:
+    entry = await _setup(hass, {})
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1):
+        await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {CONF_BRIGHTNESS_STEPS: 16, CONF_COMMAND_DELAY_MS: 300, CONF_KEEP_CONNECTED: False},
+        )
+        await hass.async_block_till_done()
+    assert fake_clients[0].stopped
+    client = fake_clients[-1]
+    assert client is not fake_clients[0]
+    assert client.command_delay == 0.3
+    assert client.keep_connected is False
+    # NumberSelector returns floats; the level planning needs an int.
+    assert entry.runtime_data.steps == 16
+    assert isinstance(entry.runtime_data.steps, int)
+```
+
+Der Reload kommt vom Update-Listener in `__init__.py` (Task 11). `OptionsFlowWithReload` gibt es erst
+seit HA 2025.8 und darf nicht zusammen mit einem Update-Listener laufen; die Integration unterstützt
+HA ab 2025.2, deshalb bleibt es beim Listener.
+
 **Step 2: Test laufen lassen**
 
-Run: `.\tools\run-tests.ps1 tests/ha/test_config_flow.py -q`
-Expected: FAIL (`Flow handler not found` o. ä.)
+Run: `.\tools\run-tests.ps1 tests/ha/test_config_flow.py tests/ha/test_coordinator.py -q`
+Expected: FAIL (`ImportError: cannot import name 'async_identify'` beim Sammeln von
+`test_config_flow.py`; `test_options_flow_reloads_with_new_options` mit `UnknownHandler`)
 
 **Step 3: `config_flow.py`**
 
@@ -5342,7 +5451,6 @@ Expected: FAIL (`Flow handler not found` o. ä.)
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import voluptuous as vol
@@ -5432,7 +5540,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
 
         configured = self._async_current_ids(include_ignore=False)
         for info in async_discovered_service_info(self.hass, connectable=True):
-            if info.address in configured or not is_clock_name(info.name or ""):
+            if info.address in configured or not is_clock_name(_display_name(info)):
                 continue
             self._candidates[info.address] = info
         if not self._candidates:
@@ -5464,7 +5572,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         try:
             await async_identify(self.hass, self._discovery.address, _display_name(self._discovery))
-        except (CltConnectionError, asyncio.TimeoutError):
+        except (CltConnectionError, TimeoutError):
             errors["base"] = "cannot_connect"
         return self.async_show_form(step_id="identify", data_schema=vol.Schema({}), errors=errors)
 
@@ -5535,8 +5643,8 @@ class CltOptionsFlow(OptionsFlow):
         return self.async_show_form(step_id="init", data_schema=schema)
 ```
 
-Hinweis: `NumberSelector` liefert `float`. In `coordinator.py` deshalb `int(...)` um
-`entry.options.get(CONF_BRIGHTNESS_STEPS, ...)` legen. Der Options-Test übergibt `int`, der Vergleich bleibt gültig.
+Der beworbene Name trägt beim echten Modul ein angehängtes CR/LF (`BT22191\r\n`). `_display_name`
+entfernt es für Titel, Platzhalter, Namensprüfung und den Namen des Identify-Clients.
 
 Die Befehlspause ist auf 1000 ms begrenzt: LDR- und REGION-Folgen brauchen mehrere Drücke, jeder
 innerhalb von ~1,5 s nach dem vorigen. Mindestens 3 Helligkeitsstufen, weil Stufe 1 die Buchstaben
@@ -5545,20 +5653,32 @@ ausschaltet und HA-Helligkeit auf 2..steps abgebildet wird.
 Die Region steht in der Auswahl kleingeschrieben (`ch_x`, passend zu `selector.region` aus Task 15) und
 wird großgeschrieben gespeichert (`CH_X`), so wie `ClockState.region` sie erwartet.
 
-**Step 4: Tests laufen lassen**
+**Step 4: `coordinator.py` – Stufenzahl als `int`**
 
-Run: `.\tools\run-tests.ps1 tests/ha/test_config_flow.py -q`
+`NumberSelector` liefert `float`. In `CltDevice.__init__` die Zeile für `self.steps` ersetzen:
+
+```python
+        # The options flow stores numbers as float (NumberSelector).
+        self.steps: int = int(entry.options.get(CONF_BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_STEPS))
+```
+
+Die Befehlspause wird ohnehin durch 1000 geteilt und darf `float` bleiben. Der Options-Test übergibt
+`int`, der Vergleich `16 == 16.0` bleibt gültig.
+
+**Step 5: Tests laufen lassen**
+
+Run: `.\tools\run-tests.ps1 tests/ha/test_config_flow.py tests/ha/test_coordinator.py -q`
 Expected: alle PASS
 
-**Step 5: Gesamtlauf**
+**Step 6: Gesamtlauf**
 
 Run: `.\tools\run-tests.ps1 -q`
 Expected: alle PASS
 
-**Step 6: Commit**
+**Step 7: Commit**
 
 ```bash
-git add custom_components/clt_wortuhr tests/ha/test_config_flow.py
+git add custom_components/clt_wortuhr tests/ha/test_config_flow.py tests/ha/test_coordinator.py
 git commit -m "Add config flow with discovery, identify and options"
 ```
 
