@@ -1,0 +1,124 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Select clock",
+        "data": { "address": "Clock" }
+      },
+      "bluetooth_confirm": {
+        "title": "CLT word clock {name}",
+        "description": "Address: {address}\nSignal: {rssi} dBm",
+        "menu_options": {
+          "identify": "Identify (clock switches off and on twice)",
+          "initial_state": "Continue"
+        }
+      },
+      "identify": {
+        "title": "Identify",
+        "description": "The clock should have switched off and on twice. Submit to return."
+      },
+      "initial_state": {
+        "title": "Current state",
+        "description": "The clock cannot report its state. Tell Home Assistant what it shows right now.",
+        "data": {
+          "initial_power": "Clock is on",
+          "initial_ldr": "Light sensor is active (brightness automatic)",
+          "initial_region": "Region"
+        },
+        "data_description": {
+          "initial_region": "Language setting of the clock. Press the REGION key on the remote once to see it."
+        }
+      }
+    },
+    "error": { "cannot_connect": "Could not connect to the clock." },
+    "abort": {
+      "already_configured": "This clock is already set up.",
+      "no_devices_found": "No CLT clock found. Check that it is powered and within Bluetooth range, then try again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "brightness_steps": "Brightness steps",
+          "command_delay_ms": "Pause between commands (ms)",
+          "keep_connected": "Keep connection open"
+        },
+        "data_description": {
+          "brightness_steps": "Number of brightness levels of the clock, including the lowest, which switches the letters off.",
+          "command_delay_ms": "Commands got lost below about 60 ms. At most 1000 ms, because light sensor and region changes need several key presses in quick succession.",
+          "keep_connected": "Off: connect only when sending, disconnect after 30 seconds."
+        }
+      }
+    }
+  },
+  "entity": {
+    "light": {
+      "clock": {
+        "state_attributes": { "effect": { "state": { "rainbow": "Rainbow", "off": "Off" } } }
+      }
+    },
+    "select": {
+      "transition": {
+        "name": "Transition",
+        "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+      },
+      "region": {
+        "name": "Region",
+        "state": {
+          "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
+          "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
+        }
+      }
+    },
+    "switch": {
+      "ldr": { "name": "Light sensor (automatic brightness)" }
+    },
+    "button": {
+      "time": { "name": "Time" },
+      "mode": { "name": "Mode" },
+      "seconds": { "name": "Show seconds" },
+      "hour_plus": { "name": "Hour up" },
+      "hour_minus": { "name": "Hour down" },
+      "minute_plus": { "name": "Minute up" },
+      "minute_minus": { "name": "Minute down" },
+      "brighter": { "name": "Brighter" },
+      "darker": { "name": "Darker" },
+      "raw_power": { "name": "Raw power toggle" },
+      "raw_red": { "name": "Raw red" },
+      "raw_green": { "name": "Raw green" },
+      "raw_dark_blue": { "name": "Raw dark blue" },
+      "raw_pink": { "name": "Raw pink" },
+      "raw_white": { "name": "Raw white" },
+      "raw_light_blue": { "name": "Raw light blue" },
+      "raw_yellow": { "name": "Raw yellow" },
+      "raw_rainbow": { "name": "Raw rainbow" },
+      "raw_normal": { "name": "Raw normal" },
+      "raw_fade": { "name": "Raw fade" },
+      "raw_matrix": { "name": "Raw matrix" },
+      "raw_slide": { "name": "Raw slide" },
+      "raw_ldr": { "name": "Raw light sensor key" },
+      "raw_region": { "name": "Raw region key" }
+    }
+  },
+  "exceptions": {
+    "send_failed": { "message": "Could not send to {name}: {error}" },
+    "unknown_device": { "message": "Device {device_id} is not a set-up CLT clock." }
+  },
+  "services": {
+    "set_assumed_state": {
+      "name": "Set assumed state",
+      "description": "Correct what Home Assistant believes the clock shows. Sends nothing to the clock.",
+      "fields": {
+        "device_id": { "name": "Clock", "description": "The clock to correct." },
+        "power": { "name": "On", "description": "Clock is on." },
+        "color": { "name": "Color", "description": "Current color." },
+        "brightness_level": { "name": "Brightness level", "description": "Current level, 1 is the lowest." },
+        "transition": { "name": "Transition", "description": "Current transition." },
+        "ldr": { "name": "Light sensor", "description": "Light sensor controls the brightness (automatic)." },
+        "region": { "name": "Region", "description": "Current region (language setting)." }
+      }
+    }
+  }
+}

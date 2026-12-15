@@ -1,0 +1,124 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Uhr auswählen",
+        "data": { "address": "Uhr" }
+      },
+      "bluetooth_confirm": {
+        "title": "CLT-Wortuhr {name}",
+        "description": "Adresse: {address}\nSignal: {rssi} dBm",
+        "menu_options": {
+          "identify": "Identifizieren (Uhr schaltet zweimal aus und ein)",
+          "initial_state": "Weiter"
+        }
+      },
+      "identify": {
+        "title": "Identifizieren",
+        "description": "Die Uhr sollte zweimal aus- und wieder eingeschaltet haben. Absenden, um zurückzukehren."
+      },
+      "initial_state": {
+        "title": "Aktueller Zustand",
+        "description": "Die Uhr kann ihren Zustand nicht melden. Gib an, was sie gerade zeigt.",
+        "data": {
+          "initial_power": "Uhr ist an",
+          "initial_ldr": "Lichtsensor ist aktiv (Helligkeit automatisch)",
+          "initial_region": "Region"
+        },
+        "data_description": {
+          "initial_region": "Spracheinstellung der Uhr. Ein Druck auf REGION an der Fernbedienung zeigt sie an."
+        }
+      }
+    },
+    "error": { "cannot_connect": "Keine Verbindung zur Uhr." },
+    "abort": {
+      "already_configured": "Diese Uhr ist bereits eingerichtet.",
+      "no_devices_found": "Keine CLT-Uhr gefunden. Ist sie eingeschaltet und in Bluetooth-Reichweite? Dann erneut versuchen."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "brightness_steps": "Helligkeitsstufen",
+          "command_delay_ms": "Pause zwischen Befehlen (ms)",
+          "keep_connected": "Verbindung halten"
+        },
+        "data_description": {
+          "brightness_steps": "Anzahl der Helligkeitsstufen der Uhr, mitgezählt die niedrigste, bei der die Buchstaben aus sind.",
+          "command_delay_ms": "Unter etwa 60 ms gingen Befehle verloren. Höchstens 1000 ms, weil Lichtsensor und Region mehrere schnelle Tastendrücke brauchen.",
+          "keep_connected": "Aus: nur zum Senden verbinden, nach 30 Sekunden trennen."
+        }
+      }
+    }
+  },
+  "entity": {
+    "light": {
+      "clock": {
+        "state_attributes": { "effect": { "state": { "rainbow": "Regenbogen", "off": "Aus" } } }
+      }
+    },
+    "select": {
+      "transition": {
+        "name": "Übergang",
+        "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+      },
+      "region": {
+        "name": "Region",
+        "state": {
+          "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
+          "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
+        }
+      }
+    },
+    "switch": {
+      "ldr": { "name": "Lichtsensor (automatische Helligkeit)" }
+    },
+    "button": {
+      "time": { "name": "Zeit" },
+      "mode": { "name": "Mode" },
+      "seconds": { "name": "Sekunden anzeigen" },
+      "hour_plus": { "name": "Stunde vor" },
+      "hour_minus": { "name": "Stunde zurück" },
+      "minute_plus": { "name": "Minute vor" },
+      "minute_minus": { "name": "Minute zurück" },
+      "brighter": { "name": "Heller" },
+      "darker": { "name": "Dunkler" },
+      "raw_power": { "name": "Roh: Ein/Aus" },
+      "raw_red": { "name": "Roh: Rot" },
+      "raw_green": { "name": "Roh: Grün" },
+      "raw_dark_blue": { "name": "Roh: Dunkelblau" },
+      "raw_pink": { "name": "Roh: Pink" },
+      "raw_white": { "name": "Roh: Weiß" },
+      "raw_light_blue": { "name": "Roh: Hellblau" },
+      "raw_yellow": { "name": "Roh: Gelb" },
+      "raw_rainbow": { "name": "Roh: Regenbogen" },
+      "raw_normal": { "name": "Roh: Normal" },
+      "raw_fade": { "name": "Roh: Fade" },
+      "raw_matrix": { "name": "Roh: Matrix" },
+      "raw_slide": { "name": "Roh: Slide" },
+      "raw_ldr": { "name": "Roh: Lichtsensor-Taste" },
+      "raw_region": { "name": "Roh: Region-Taste" }
+    }
+  },
+  "exceptions": {
+    "send_failed": { "message": "Senden an {name} fehlgeschlagen: {error}" },
+    "unknown_device": { "message": "Gerät {device_id} ist keine eingerichtete CLT-Uhr." }
+  },
+  "services": {
+    "set_assumed_state": {
+      "name": "Angenommenen Zustand setzen",
+      "description": "Korrigiert, was Home Assistant über die Uhr annimmt. Sendet nichts an die Uhr.",
+      "fields": {
+        "device_id": { "name": "Uhr", "description": "Die zu korrigierende Uhr." },
+        "power": { "name": "An", "description": "Uhr ist an." },
+        "color": { "name": "Farbe", "description": "Aktuelle Farbe." },
+        "brightness_level": { "name": "Helligkeitsstufe", "description": "Aktuelle Stufe, 1 ist die niedrigste." },
+        "transition": { "name": "Übergang", "description": "Aktueller Übergang." },
+        "ldr": { "name": "Lichtsensor", "description": "Lichtsensor regelt die Helligkeit (automatisch)." },
+        "region": { "name": "Region", "description": "Aktuelle Region (Spracheinstellung)." }
+      }
+    }
+  }
+}

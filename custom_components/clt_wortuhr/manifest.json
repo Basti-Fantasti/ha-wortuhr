@@ -1,0 +1,26 @@
+{
+  "domain": "clt_wortuhr",
+  "name": "CLT Wortuhr",
+  "after_dependencies": ["frontend", "http"],
+  "bluetooth": [
+    { "local_name": "BT0*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT1*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT2*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT3*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT4*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT5*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT6*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT7*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT8*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true },
+    { "local_name": "BT9*", "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true }
+  ],
+  "codeowners": ["@Basti-Fantasti"],
+  "config_flow": true,
+  "dependencies": ["bluetooth_adapters"],
+  "documentation": "https://github.com/Basti-Fantasti/ha-wortuhr",
+  "integration_type": "device",
+  "iot_class": "assumed_state",
+  "issue_tracker": "https://github.com/Basti-Fantasti/ha-wortuhr/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
