@@ -1278,6 +1278,29 @@ async def test_supersede_in_the_middle_of_a_job_stops_it() -> None:
     assert fake.writes == [encode(Command.DARKER), encode(Command.BRIGHTER)]
 
 
+async def test_empty_job_with_key_stops_a_running_job_and_waits_for_it() -> None:
+    fake = FakeBleakClient()
+    sent: list[Command] = []
+    stopper: list[asyncio.Task[bool]] = []
+
+    async def sleep(delay: float) -> None:
+        # Runs after the first command: an empty job with the same key arrives.
+        if not stopper:
+            stopper.append(asyncio.create_task(client.send([], key="brightness")))
+            await real_sleep(0)
+
+    client = make_client(FakeConnector(fake), command_delay=0.1, on_sent=sent.append, sleep=sleep)
+    await client.start()
+    run = asyncio.create_task(client.send([Command.DARKER] * 5, key="brightness"))
+    await run_loop()
+    assert await stopper[0] is True
+    # The empty job resolves only after the replaced job has ended.
+    assert run.done()
+    assert await run is False
+    await client.stop()
+    assert sent == [Command.DARKER]
+
+
 async def test_jobs_without_key_are_never_superseded() -> None:
     gate = asyncio.Event()
     fake = FakeBleakClient()
@@ -2576,6 +2599,8 @@ class FakeClient:
         # release() or stop() is called.
         self.hold_after: int | None = None
         self._held: list[tuple[asyncio.Future[None], int]] = []
+        # Running sends as [key, superseded], for the key replacement of CltClient.
+        self._running: list[list] = []
         self.calls: list[tuple[list[Command], str | None, bool]] = []
         self.history: deque[tuple[float, str]] = deque(maxlen=20)
         self._listeners: list[Callable[[bool], None]] = []
@@ -2625,17 +2650,28 @@ class FakeClient:
         limit, self.fail_after = self.fail_after, None
         supersede, self.supersede_after = self.supersede_after, None
         hold, self.hold_after = self.hold_after, None
-        for index, command in enumerate(commands):
-            if hold is not None and index == hold:
-                future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-                self._held.append((future, index))
-                await future
-            if limit is not None and index >= limit:
-                raise CltConnectionError("link lost", sent=index)
-            if supersede is not None and index >= supersede:
-                return False
-            self.sent.append(command)
-            self.on_sent(command)
+        # Like CltClient: a newer send with the same key replaces a running one
+        # before its next command. Unlike CltClient, the newer send does not wait.
+        job = [key, False]
+        if key is not None:
+            for other in self._running:
+                if other[0] == key:
+                    other[1] = True
+        self._running.append(job)
+        try:
+            for index, command in enumerate(commands):
+                if hold is not None and index == hold:
+                    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                    self._held.append((future, index))
+                    await future
+                if limit is not None and index >= limit:
+                    raise CltConnectionError("link lost", sent=index)
+                if job[1] or (supersede is not None and index >= supersede):
+                    return False
+                self.sent.append(command)
+                self.on_sent(command)
+        finally:
+            self._running.remove(job)
         if limit is not None:
             raise CltConnectionError("link lost", sent=len(commands))
         return True
@@ -3268,6 +3304,8 @@ class CltDevice:
         # Whether the clock was advertising when last checked (on-demand availability).
         self._present = False
         self._listeners: list[Callable[[], None]] = []
+        # Number of async_set_level calls waiting for their brightness job.
+        self._brightness_runs = 0
         # Removes the Home Assistant stop listener; None once it fired.
         self._unsub_hass_stop: CALLBACK_TYPE | None = None
         # LDR and REGION sequences are planned from the assumed state, so they
@@ -3388,7 +3426,12 @@ class CltDevice:
         # there is no await: no other LDR job can be queued in between, so the
         # clock is still on manual brightness when the job runs.
         self._set_state(replace(self.state, level=None))
-        if await self.async_send(commands, key="brightness"):
+        self._brightness_runs += 1
+        try:
+            done = await self.async_send(commands, key="brightness")
+        finally:
+            self._brightness_runs -= 1
+        if done:
             # The clock may have been switched off, or to the light sensor, while
             # the job ran. Then the level is unknown.
             known = self.state.power and not self.state.ldr
@@ -4809,7 +4852,7 @@ async def test_set_assumed_state_overwrites_verbatim_and_sends_nothing(
     state = setup_entry.runtime_data.state
     assert (state.power, state.color, state.level, state.transition) == (False, Command.PINK, 3, Command.FADE)
     assert (state.ldr, state.region) == (True, "CH_X")
-    assert fake_clients[0].sent == []
+    assert fake_clients[0].calls == []
 
 
 async def test_partial_update_keeps_other_fields(
@@ -4939,6 +4982,23 @@ async def test_correction_times_out_while_busy(
     assert err.value.translation_key == "device_busy"
     assert err.value.translation_placeholders == {"name": setup_entry.title}
     assert setup_entry.runtime_data.state.region == "CH"
+
+
+async def test_correction_stops_a_running_brightness_run(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    client = fake_clients[0]
+    client.hold_after = 3
+    run = hass.async_create_task(setup_entry.runtime_data.async_set_level(4))
+    await wait_until_held(client)
+    await _call(hass, {"device_id": _device_id(hass), "brightness_level": 7})
+    client.release()
+    await run
+    # The run was replaced by an empty brightness job: it sends nothing more
+    # and does not overwrite the corrected level when it ends.
+    assert client.calls[-1] == ([], "brightness", False)
+    assert client.sent == [Command.DARKER] * 3
+    assert setup_entry.runtime_data.state.level == 7
 
 
 async def test_invalid_level_does_not_wait_for_sequence(
@@ -5105,7 +5165,7 @@ def async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_SET_ASSUMED_STATE, set_assumed_state, schema=SCHEMA)
 ```
 
-In `coordinator.py` unter `SAVE_DELAY` die Konstante und nach `set_assumed` die Methode ergänzen:
+In `coordinator.py` unter `SAVE_DELAY` die Konstante und nach `set_assumed` die Methoden ergänzen:
 
 ```python
 # Seconds a state correction waits for a running power, LDR or REGION sequence.
@@ -5118,11 +5178,13 @@ ASSUMED_STATE_TIMEOUT = 30
 
         A power, LDR or REGION sequence sets the state it planned when it ends.
         Waiting for the sequence lock applies the correction after that, so the
-        correction wins.
+        correction wins. A brightness run would set its level when it ends as
+        well, so it is stopped first; its remaining presses are not sent.
         """
         try:
             async with asyncio.timeout(ASSUMED_STATE_TIMEOUT):
                 async with self._sequence_lock:
+                    await self._async_stop_brightness_run()
                     self.set_assumed(**changes)
         except TimeoutError as err:
             raise ServiceValidationError(
@@ -5130,6 +5192,20 @@ ASSUMED_STATE_TIMEOUT = 30
                 translation_key="device_busy",
                 translation_placeholders={"name": self.name},
             ) from err
+
+    async def _async_stop_brightness_run(self) -> None:
+        """Replace a queued or running brightness job and wait until it ended.
+
+        An empty job with the same key supersedes it. The client runs jobs in
+        order, so the empty job resolves after the replaced one stopped and its
+        caller has seen the result.
+        """
+        if not self._brightness_runs:
+            return
+        try:
+            await self.client.send([], key="brightness")
+        except CltConnectionError:
+            pass  # The client stopped, which failed the brightness job as well.
 ```
 
 **Step 4: `services.yaml`**

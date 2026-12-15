@@ -196,6 +196,29 @@ async def test_supersede_in_the_middle_of_a_job_stops_it() -> None:
     assert fake.writes == [encode(Command.DARKER), encode(Command.BRIGHTER)]
 
 
+async def test_empty_job_with_key_stops_a_running_job_and_waits_for_it() -> None:
+    fake = FakeBleakClient()
+    sent: list[Command] = []
+    stopper: list[asyncio.Task[bool]] = []
+
+    async def sleep(delay: float) -> None:
+        # Runs after the first command: an empty job with the same key arrives.
+        if not stopper:
+            stopper.append(asyncio.create_task(client.send([], key="brightness")))
+            await real_sleep(0)
+
+    client = make_client(FakeConnector(fake), command_delay=0.1, on_sent=sent.append, sleep=sleep)
+    await client.start()
+    run = asyncio.create_task(client.send([Command.DARKER] * 5, key="brightness"))
+    await run_loop()
+    assert await stopper[0] is True
+    # The empty job resolves only after the replaced job has ended.
+    assert run.done()
+    assert await run is False
+    await client.stop()
+    assert sent == [Command.DARKER]
+
+
 async def test_jobs_without_key_are_never_superseded() -> None:
     gate = asyncio.Event()
     fake = FakeBleakClient()

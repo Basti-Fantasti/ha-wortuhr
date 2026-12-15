@@ -70,6 +70,8 @@ class CltDevice:
         # Whether the clock was advertising when last checked (on-demand availability).
         self._present = False
         self._listeners: list[Callable[[], None]] = []
+        # Number of async_set_level calls waiting for their brightness job.
+        self._brightness_runs = 0
         # Removes the Home Assistant stop listener; None once it fired.
         self._unsub_hass_stop: CALLBACK_TYPE | None = None
         # LDR and REGION sequences are planned from the assumed state, so they
@@ -190,7 +192,12 @@ class CltDevice:
         # there is no await: no other LDR job can be queued in between, so the
         # clock is still on manual brightness when the job runs.
         self._set_state(replace(self.state, level=None))
-        if await self.async_send(commands, key="brightness"):
+        self._brightness_runs += 1
+        try:
+            done = await self.async_send(commands, key="brightness")
+        finally:
+            self._brightness_runs -= 1
+        if done:
             # The clock may have been switched off, or to the light sensor, while
             # the job ran. Then the level is unknown.
             known = self.state.power and not self.state.ldr
@@ -281,11 +288,13 @@ class CltDevice:
 
         A power, LDR or REGION sequence sets the state it planned when it ends.
         Waiting for the sequence lock applies the correction after that, so the
-        correction wins.
+        correction wins. A brightness run would set its level when it ends as
+        well, so it is stopped first; its remaining presses are not sent.
         """
         try:
             async with asyncio.timeout(ASSUMED_STATE_TIMEOUT):
                 async with self._sequence_lock:
+                    await self._async_stop_brightness_run()
                     self.set_assumed(**changes)
         except TimeoutError as err:
             raise ServiceValidationError(
@@ -293,6 +302,20 @@ class CltDevice:
                 translation_key="device_busy",
                 translation_placeholders={"name": self.name},
             ) from err
+
+    async def _async_stop_brightness_run(self) -> None:
+        """Replace a queued or running brightness job and wait until it ended.
+
+        An empty job with the same key supersedes it. The client runs jobs in
+        order, so the empty job resolves after the replaced one stopped and its
+        caller has seen the result.
+        """
+        if not self._brightness_runs:
+            return
+        try:
+            await self.client.send([], key="brightness")
+        except CltConnectionError:
+            pass  # The client stopped, which failed the brightness job as well.
 
     # -------------------------------------------------------------- internal
 

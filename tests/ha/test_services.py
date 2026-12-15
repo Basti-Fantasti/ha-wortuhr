@@ -59,7 +59,7 @@ async def test_set_assumed_state_overwrites_verbatim_and_sends_nothing(
     state = setup_entry.runtime_data.state
     assert (state.power, state.color, state.level, state.transition) == (False, Command.PINK, 3, Command.FADE)
     assert (state.ldr, state.region) == (True, "CH_X")
-    assert fake_clients[0].sent == []
+    assert fake_clients[0].calls == []
 
 
 async def test_partial_update_keeps_other_fields(
@@ -189,6 +189,23 @@ async def test_correction_times_out_while_busy(
     assert err.value.translation_key == "device_busy"
     assert err.value.translation_placeholders == {"name": setup_entry.title}
     assert setup_entry.runtime_data.state.region == "CH"
+
+
+async def test_correction_stops_a_running_brightness_run(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    client = fake_clients[0]
+    client.hold_after = 3
+    run = hass.async_create_task(setup_entry.runtime_data.async_set_level(4))
+    await wait_until_held(client)
+    await _call(hass, {"device_id": _device_id(hass), "brightness_level": 7})
+    client.release()
+    await run
+    # The run was replaced by an empty brightness job: it sends nothing more
+    # and does not overwrite the corrected level when it ends.
+    assert client.calls[-1] == ([], "brightness", False)
+    assert client.sent == [Command.DARKER] * 3
+    assert setup_entry.runtime_data.state.level == 7
 
 
 async def test_invalid_level_does_not_wait_for_sequence(

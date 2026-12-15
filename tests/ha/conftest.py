@@ -90,6 +90,8 @@ class FakeClient:
         # release() or stop() is called.
         self.hold_after: int | None = None
         self._held: list[tuple[asyncio.Future[None], int]] = []
+        # Running sends as [key, superseded], for the key replacement of CltClient.
+        self._running: list[list] = []
         self.calls: list[tuple[list[Command], str | None, bool]] = []
         self.history: deque[tuple[float, str]] = deque(maxlen=20)
         self._listeners: list[Callable[[bool], None]] = []
@@ -139,17 +141,28 @@ class FakeClient:
         limit, self.fail_after = self.fail_after, None
         supersede, self.supersede_after = self.supersede_after, None
         hold, self.hold_after = self.hold_after, None
-        for index, command in enumerate(commands):
-            if hold is not None and index == hold:
-                future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-                self._held.append((future, index))
-                await future
-            if limit is not None and index >= limit:
-                raise CltConnectionError("link lost", sent=index)
-            if supersede is not None and index >= supersede:
-                return False
-            self.sent.append(command)
-            self.on_sent(command)
+        # Like CltClient: a newer send with the same key replaces a running one
+        # before its next command. Unlike CltClient, the newer send does not wait.
+        job = [key, False]
+        if key is not None:
+            for other in self._running:
+                if other[0] == key:
+                    other[1] = True
+        self._running.append(job)
+        try:
+            for index, command in enumerate(commands):
+                if hold is not None and index == hold:
+                    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                    self._held.append((future, index))
+                    await future
+                if limit is not None and index >= limit:
+                    raise CltConnectionError("link lost", sent=index)
+                if job[1] or (supersede is not None and index >= supersede):
+                    return False
+                self.sent.append(command)
+                self.on_sent(command)
+        finally:
+            self._running.remove(job)
         if limit is not None:
             raise CltConnectionError("link lost", sent=len(commands))
         return True
