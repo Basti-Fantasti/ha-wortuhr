@@ -1,6 +1,7 @@
 import { CltWortuhrRemoteCard } from "./remote-card";
 import { CARD_VERSION } from "./model";
 import { CltWortuhrDialog, CltWortuhrTileCard } from "./tile-card";
+import { CltWortuhrCardEditor } from "./editor";
 
 declare global {
   interface Window {
@@ -27,6 +28,7 @@ registerCard({
   preview: true,
 });
 
+define("clt-wortuhr-card-editor", CltWortuhrCardEditor);
 define("clt-wortuhr-dialog", CltWortuhrDialog);
 define("clt-wortuhr-tile-card", CltWortuhrTileCard);
 

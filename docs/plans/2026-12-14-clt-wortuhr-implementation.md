@@ -6186,7 +6186,7 @@ export function hassChanged(
 }
 
 export function firstClockDevice(hass: HomeAssistant): string | undefined {
-  return Object.values(hass.entities).find((e) => e.platform === DOMAIN && e.device_id)?.device_id ?? undefined;
+  return Object.values(hass.entities ?? {}).find((e) => e.platform === DOMAIN && e.device_id)?.device_id ?? undefined;
 }
 
 export function deviceName(hass: HomeAssistant, deviceId?: string): string {
@@ -6258,6 +6258,7 @@ const TEXT: Record<string, Record<string, string>> = {
     minute: "Min",
     device: "Uhr",
     name: "Name (optional)",
+    name_helper: "Leer lassen, um den Gerätenamen zu zeigen.",
     show_time: "Tasten zum Stellen der Uhrzeit zeigen",
     unchanged: "unverändert",
     off: "Aus",
@@ -6301,6 +6302,7 @@ const TEXT: Record<string, Record<string, string>> = {
     minute: "Min",
     device: "Clock",
     name: "Name (optional)",
+    name_helper: "Leave empty to show the device name.",
     show_time: "Show time setting keys",
     unchanged: "unchanged",
     off: "Off",
@@ -6397,7 +6399,8 @@ export class CltWortuhrRemoteCard extends LitElement {
   }
 
   static getStubConfig(hass: HomeAssistant): Partial<CardConfig> {
-    return { device_id: firstClockDevice(hass), show_time: true };
+    const deviceId = firstClockDevice(hass);
+    return deviceId ? { device_id: deviceId, show_time: true } : { show_time: true };
   }
 
   setConfig(config: CardConfig): void {
@@ -7392,7 +7395,8 @@ export class CltWortuhrTileCard extends LitElement {
   }
 
   static getStubConfig(hass: HomeAssistant): Partial<CardConfig> {
-    return { device_id: firstClockDevice(hass) };
+    const deviceId = firstClockDevice(hass);
+    return deviceId ? { device_id: deviceId } : {};
   }
 
   setConfig(config: CardConfig): void {
@@ -7724,6 +7728,7 @@ git commit -m "Add tile card with remote popup"
 **Files:**
 - Create: `frontend/src/editor.ts`
 - Modify: `frontend/src/index.ts`
+- Modify: `frontend/src/model.ts`, `frontend/src/remote-card.ts`, `frontend/src/tile-card.ts` (Text `name_helper`, `getStubConfig` ohne `device_id`, wenn es keine Uhr gibt)
 
 **Step 1: `src/editor.ts`**
 
@@ -7732,6 +7737,9 @@ import { LitElement, html, nothing } from "lit";
 import type { CardConfig, HomeAssistant } from "./types";
 import { DOMAIN, t } from "./model";
 
+/** Optional keys that are left out of the stored config when empty. */
+const OPTIONAL_TEXT_KEYS = ["device_id", "name"] as const;
+
 /** Shared visual editor for both cards, built on HA's ha-form. */
 export class CltWortuhrCardEditor extends LitElement {
   static properties = { hass: { attribute: false }, _config: { state: true } };
@@ -7739,7 +7747,7 @@ export class CltWortuhrCardEditor extends LitElement {
   private _config?: CardConfig;
 
   setConfig(config: CardConfig): void {
-    this._config = config;
+    this._config = { ...config };
   }
 
   private get _schema() {
@@ -7753,12 +7761,23 @@ export class CltWortuhrCardEditor extends LitElement {
     return schema;
   }
 
-  private _label = (field: { name: string }) =>
-    t(this.hass, field.name === "device_id" ? "device" : field.name);
+  private _label = (field: { name: string }) => t(this.hass, field.name === "device_id" ? "device" : field.name);
+
+  private _helper = (field: { name: string }) => (field.name === "name" ? t(this.hass, "name_helper") : undefined);
 
   private _changed(ev: CustomEvent): void {
-    this._config = ev.detail.value as CardConfig;
-    this.dispatchEvent(new CustomEvent("config-changed", { detail: { config: this._config }, bubbles: true, composed: true }));
+    ev.stopPropagation();
+    // ha-form sends the complete data; a key it removed must stay removed.
+    const config: Record<string, unknown> = { ...(ev.detail.value as Partial<CardConfig>) };
+    for (const key of OPTIONAL_TEXT_KEYS) {
+      const value = config[key];
+      if (value === undefined || value === null || (typeof value === "string" && value.trim() === "")) {
+        delete config[key];
+      }
+    }
+    if (this._config?.type) config.type = this._config.type;
+    this._config = config as unknown as CardConfig;
+    this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
   }
 
   protected render() {
@@ -7768,6 +7787,7 @@ export class CltWortuhrCardEditor extends LitElement {
       .data=${this._config}
       .schema=${this._schema}
       .computeLabel=${this._label}
+      .computeHelper=${this._helper}
       @value-changed=${this._changed}
     ></ha-form>`;
   }

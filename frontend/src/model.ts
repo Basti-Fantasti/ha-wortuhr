@@ -94,7 +94,7 @@ export function hassChanged(
 }
 
 export function firstClockDevice(hass: HomeAssistant): string | undefined {
-  return Object.values(hass.entities).find((e) => e.platform === DOMAIN && e.device_id)?.device_id ?? undefined;
+  return Object.values(hass.entities ?? {}).find((e) => e.platform === DOMAIN && e.device_id)?.device_id ?? undefined;
 }
 
 export function deviceName(hass: HomeAssistant, deviceId?: string): string {
@@ -166,6 +166,7 @@ const TEXT: Record<string, Record<string, string>> = {
     minute: "Min",
     device: "Uhr",
     name: "Name (optional)",
+    name_helper: "Leer lassen, um den Gerätenamen zu zeigen.",
     show_time: "Tasten zum Stellen der Uhrzeit zeigen",
     unchanged: "unverändert",
     off: "Aus",
@@ -209,6 +210,7 @@ const TEXT: Record<string, Record<string, string>> = {
     minute: "Min",
     device: "Clock",
     name: "Name (optional)",
+    name_helper: "Leave empty to show the device name.",
     show_time: "Show time setting keys",
     unchanged: "unchanged",
     off: "Off",

@@ -58,7 +58,8 @@ export class CltWortuhrRemoteCard extends LitElement {
   }
 
   static getStubConfig(hass: HomeAssistant): Partial<CardConfig> {
-    return { device_id: firstClockDevice(hass), show_time: true };
+    const deviceId = firstClockDevice(hass);
+    return deviceId ? { device_id: deviceId, show_time: true } : { show_time: true };
   }
 
   setConfig(config: CardConfig): void {
