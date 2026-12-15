@@ -12,7 +12,7 @@ Dieser angenommene Zustand ist im Abschnitt [Angenommener Zustand](#angenommener
 
 ## Voraussetzungen
 
-- Home Assistant 2025.2 oder neuer
+- Home Assistant 2025.3 oder neuer
 - Ein Bluetooth-Adapter am Home-Assistant-Host, eingerichtet in der Integration Bluetooth
 - Eine CLT-Wortuhr mit Bluetooth-Modul in Funkreichweite. Das Modul meldet sich als `BT` mit Ziffern, zum Beispiel `BT22191`.
 

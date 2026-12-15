@@ -3675,8 +3675,9 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddC
     return None
 ```
 
-Hinweis: `AddConfigEntryEntitiesCallback` gibt es seit HA 2025.2. Meldet der Import einen Fehler,
-`AddEntitiesCallback` verwenden und `hacs.json` → `homeassistant` entsprechend setzen.
+Hinweis: `AddConfigEntryEntitiesCallback` gibt es seit HA 2025.3 (in 2025.2.0 fehlt es in
+`homeassistant/helpers/entity_platform.py`). Diese Version bestimmt das Minimum in `hacs.json`.
+Alle übrigen genutzten HA-APIs gibt es in 2025.3.0 ebenfalls.
 
 Das Manifest hat `"config_flow": true`. Home Assistant importiert beim Einrichten jedes Eintrags
 die Plattform `config_flow` und bricht sonst mit `SETUP_ERROR` ("Import error") ab. Bis Task 16
@@ -5684,7 +5685,7 @@ async def test_options_flow_reloads_with_new_options(
 
 Der Reload kommt vom Update-Listener in `__init__.py` (Task 11). `OptionsFlowWithReload` gibt es erst
 seit HA 2025.8 und darf nicht zusammen mit einem Update-Listener laufen; die Integration unterstützt
-HA ab 2025.2, deshalb bleibt es beim Listener.
+HA ab 2025.3, deshalb bleibt es beim Listener.
 
 **Step 2: Test laufen lassen**
 
@@ -8171,14 +8172,14 @@ git commit -m "Serve card bundle from the integration"
 ```json
 {
   "name": "CLT Wortuhr",
-  "homeassistant": "2025.2.0",
+  "homeassistant": "2025.3.0",
   "render_readme": true
 }
 ```
 
 **Step 2: README schreiben** (stop-slop-Skill anwenden, Deutsch). Inhalt:
 1. Wozu: Steuerung von CLT-Wortuhren mit Bluetooth-Modul, ersetzt die CLTRemote-App.
-2. Voraussetzungen: Bluetooth-Adapter am HA-Host, HA ≥ 2025.2.
+2. Voraussetzungen: Bluetooth-Adapter am HA-Host, HA ≥ 2025.3.
 3. Installation über HACS als benutzerdefiniertes Repository (Kategorie Integration).
 4. Einrichtung: automatische Erkennung, Identifizieren, Anfangszustand.
 5. Entitäten (Tabelle aus dem Design). Hinweise: Helligkeit wirkt nur mit manuellem Lichtsensor, die
