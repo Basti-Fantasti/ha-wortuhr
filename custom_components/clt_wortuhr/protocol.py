@@ -22,6 +22,11 @@ NAME_PATTERN = re.compile(r"BT\d")
 
 WHITE_SATURATION_LIMIT = 25.0
 
+# Settings behind the REGION key, in the order the clock cycles through them.
+# The first press only shows the current one; each further press within about
+# 1.5 s moves on by one.
+REGIONS: tuple[str, ...] = ("DE", "DE_SW", "DE_BA", "DE_SA", "CH", "CH_X", "EN", "FR", "IT", "NL", "ES")
+
 
 class Command(Enum):
     """Keys of the CLT remote and their NEC codes."""
@@ -101,13 +106,20 @@ def nearest_color(hue: float, saturation: float) -> Command:
 
 
 def brightness_to_level(brightness: int, steps: int) -> int:
-    """Map HA brightness (0-255) to a clock level (1..steps)."""
-    return max(1, min(steps, round(brightness / 255 * steps)))
+    """Map HA brightness (0-255) to a visible clock level (2..steps).
+
+    Level 1 is the darkest position, where the letters are off. A light that
+    is on must stay readable, so HA brightness never maps to it. Needs steps >= 3.
+    """
+    visible = steps - 2
+    return max(2, min(steps, 2 + round((brightness - 1) * visible / 254)))
 
 
 def level_to_brightness(level: int, steps: int) -> int:
     """Map a clock level (1..steps) to HA brightness (1-255)."""
-    return max(1, round(level / steps * 255))
+    if level <= 2:
+        return 1
+    return 1 + round((level - 2) * 254 / (steps - 2))
 
 
 def is_clock_name(name: str) -> bool:
