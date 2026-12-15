@@ -1,15 +1,21 @@
 """Tests for button entities."""
 
 import asyncio
+from collections import Counter
+from datetime import timedelta
+from unittest.mock import patch
 
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN, SERVICE_PRESS
+from homeassistant.config_entries import RELOAD_AFTER_UPDATE_DELAY
 from homeassistant.const import ATTR_ENTITY_ID, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
+from custom_components.clt_wortuhr.button import BUTTONS
 from custom_components.clt_wortuhr.coordinator import CltDevice
 from custom_components.clt_wortuhr.protocol import Command
 
@@ -143,3 +149,46 @@ async def test_raw_ldr_and_region_settle_like_a_sequence(
     await device.async_press(command)
     assert fake_clients[0].calls == [([command], None, True)]
     assert device.state == before
+
+
+def test_every_key_has_exactly_one_button() -> None:
+    commands = [description.command for description in BUTTONS]
+    assert set(commands) == set(Command)
+    assert [command for command, count in Counter(commands).items() if count > 1] == []
+
+
+async def test_enabled_raw_button_presses_its_key(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    registry = er.async_get(hass)
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, "raw_red")
+    registry.async_update_entity(entity_id, disabled_by=None)
+    # Home Assistant reloads the config entry after enabling an entity.
+    with patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=RELOAD_AFTER_UPDATE_DELAY + 1))
+        await hass.async_block_till_done()
+    assert len(fake_clients) == 2
+    await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[1].sent == [Command.RED]
+    assert setup_entry.runtime_data.state.color is Command.RED
+
+
+async def test_raw_transition_while_clock_is_off_changes_no_state(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(power=False)
+    before = device.state
+    await device.async_press(Command.FADE)
+    assert fake_clients[0].sent == [Command.FADE]
+    assert device.state == before
+
+
+async def test_raw_ldr_press_before_an_ldr_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    await device.async_press(Command.LDR)
+    await device.async_set_ldr(True)
+    assert fake_clients[0].calls == [([Command.LDR], None, True), ([Command.LDR, Command.LDR], None, True)]
+    assert device.state.ldr is True

@@ -1398,6 +1398,7 @@ async def test_sequence_is_not_resumed_after_a_partial_failure() -> None:
     with pytest.raises(CltConnectionError) as info:
         await client.send([Command.LDR, Command.LDR], sequence=True)
     assert info.value.sent == 1
+    await run_loop()  # the caller resumes before the worker settles
     assert sleeps.calls[-1] == SEQUENCE_SETTLE  # settles after a failure too
     await client.stop()
     assert fake.writes == [encode(Command.LDR)]
@@ -1446,6 +1447,23 @@ async def test_settle_wait_follows_a_sequence_but_not_a_normal_job() -> None:
     await client.send([Command.POWER])
     await client.stop()
     assert sleeps.calls == [0.5, 0.5, 0.5, 0.5, 7.0, 0.5]
+
+
+async def test_caller_continues_before_the_next_job_sends() -> None:
+    log: list[str] = []
+    client = make_client(
+        FakeConnector(FakeBleakClient()), on_sent=lambda command: log.append(command.name), sleep=Sleeps()
+    )
+    await client.start()
+
+    async def first() -> None:
+        await client.send([Command.POWER])
+        log.append("first resumed")
+
+    jobs = [asyncio.create_task(first()), asyncio.create_task(client.send([Command.RED]))]
+    await asyncio.gather(*jobs)
+    await client.stop()
+    assert log == ["POWER", "first resumed", "RED"]
 
 
 async def test_idle_timeout_disconnects_in_on_demand_mode() -> None:
@@ -1778,6 +1796,9 @@ class CltClient:
                     self._resolve_error(job, CltConnectionError(str(err), sent=job.sent))
                 finally:
                     self._current = None
+                # Let the caller continue before the next job writes anything:
+                # it may set the assumed state from this job's result.
+                await asyncio.sleep(0)
                 if job.sequence:
                     await self._sleep(self._settle)
             self._arm_idle_timer()
@@ -4260,15 +4281,21 @@ git commit -m "Add transition and region selects and light sensor switch"
 """Tests for button entities."""
 
 import asyncio
+from collections import Counter
+from datetime import timedelta
+from unittest.mock import patch
 
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN, SERVICE_PRESS
+from homeassistant.config_entries import RELOAD_AFTER_UPDATE_DELAY
 from homeassistant.const import ATTR_ENTITY_ID, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
+from custom_components.clt_wortuhr.button import BUTTONS
 from custom_components.clt_wortuhr.coordinator import CltDevice
 from custom_components.clt_wortuhr.protocol import Command
 
@@ -4402,6 +4429,49 @@ async def test_raw_ldr_and_region_settle_like_a_sequence(
     await device.async_press(command)
     assert fake_clients[0].calls == [([command], None, True)]
     assert device.state == before
+
+
+def test_every_key_has_exactly_one_button() -> None:
+    commands = [description.command for description in BUTTONS]
+    assert set(commands) == set(Command)
+    assert [command for command, count in Counter(commands).items() if count > 1] == []
+
+
+async def test_enabled_raw_button_presses_its_key(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    registry = er.async_get(hass)
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, "raw_red")
+    registry.async_update_entity(entity_id, disabled_by=None)
+    # Home Assistant reloads the config entry after enabling an entity.
+    with patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=RELOAD_AFTER_UPDATE_DELAY + 1))
+        await hass.async_block_till_done()
+    assert len(fake_clients) == 2
+    await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[1].sent == [Command.RED]
+    assert setup_entry.runtime_data.state.color is Command.RED
+
+
+async def test_raw_transition_while_clock_is_off_changes_no_state(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(power=False)
+    before = device.state
+    await device.async_press(Command.FADE)
+    assert fake_clients[0].sent == [Command.FADE]
+    assert device.state == before
+
+
+async def test_raw_ldr_press_before_an_ldr_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    await device.async_press(Command.LDR)
+    await device.async_set_ldr(True)
+    assert fake_clients[0].calls == [([Command.LDR], None, True), ([Command.LDR, Command.LDR], None, True)]
+    assert device.state.ldr is True
 ```
 
 **Step 2: Test laufen lassen**
@@ -4424,6 +4494,8 @@ In `coordinator.py` vor `set_assumed`:
         sequence job, so the settle pause keeps a following LDR or REGION
         sequence from counting it as its first press.
         """
+        # FIFO order and the settle pause come from CltClient and are tested in
+        # tests/test_client.py; the FakeClient of the HA tests cannot show them.
         if command is Command.POWER:
             async with self._sequence_lock:
                 await self.async_send([command])
@@ -4453,7 +4525,7 @@ from .protocol import Command
 
 @dataclass(frozen=True, kw_only=True)
 class CltButtonDescription(ButtonEntityDescription):
-    """Button bound to one remote key."""
+    """Button bound to one remote key. CltEntity sets the translation key from key."""
 
     command: Command
 
@@ -4461,16 +4533,13 @@ class CltButtonDescription(ButtonEntityDescription):
 def _main(
     key: str, command: Command, icon: str, category: EntityCategory | None = None
 ) -> CltButtonDescription:
-    return CltButtonDescription(
-        key=key, translation_key=key, command=command, icon=icon, entity_category=category
-    )
+    return CltButtonDescription(key=key, command=command, icon=icon, entity_category=category)
 
 
 def _raw(command: Command) -> CltButtonDescription:
     key = f"raw_{command.name.lower()}"
     return CltButtonDescription(
         key=key,
-        translation_key=key,
         command=command,
         icon="mdi:remote",
         entity_registry_enabled_default=False,
@@ -6415,6 +6484,10 @@ git commit -m "Serve card bundle from the integration"
 4. Einrichtung: automatische Erkennung, Identifizieren, Anfangszustand.
 5. Entitäten (Tabelle aus dem Design). Hinweise: Helligkeit wirkt nur mit manuellem Lichtsensor, die
    Integration schaltet ihn dafür selbst um. Farben wirken nur bei eingeschalteter Uhr.
+   - Die Roh-Tasten Lichtsensor und Region zeigen die Einstellung auf der Uhr nur an und schalten sie
+     nie um. Zum Umschalten dienen der Schalter Lichtsensor und die Auswahl Region.
+   - Die Taste Mode öffnet das Einstellungsmenü der Uhr. Es bleibt offen, bis man Zeit drückt. Tasten,
+     die man im Menü drückt, wirken dort womöglich anders, als die Integration annimmt.
 6. **Angenommener Zustand**: was das bedeutet, wann er falsch wird (IR-Fernbedienung, Stromausfall),
    wie man ihn korrigiert (Karte → ⋯ oder Service `clt_wortuhr.set_assumed_state`).
 7. Optionen (Helligkeitsstufen, Pause, Verbindung halten).

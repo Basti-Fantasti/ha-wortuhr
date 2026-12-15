@@ -253,6 +253,8 @@ class CltDevice:
         sequence job, so the settle pause keeps a following LDR or REGION
         sequence from counting it as its first press.
         """
+        # FIFO order and the settle pause come from CltClient and are tested in
+        # tests/test_client.py; the FakeClient of the HA tests cannot show them.
         if command is Command.POWER:
             async with self._sequence_lock:
                 await self.async_send([command])

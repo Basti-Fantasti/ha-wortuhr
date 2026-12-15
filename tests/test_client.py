@@ -316,6 +316,7 @@ async def test_sequence_is_not_resumed_after_a_partial_failure() -> None:
     with pytest.raises(CltConnectionError) as info:
         await client.send([Command.LDR, Command.LDR], sequence=True)
     assert info.value.sent == 1
+    await run_loop()  # the caller resumes before the worker settles
     assert sleeps.calls[-1] == SEQUENCE_SETTLE  # settles after a failure too
     await client.stop()
     assert fake.writes == [encode(Command.LDR)]
@@ -364,6 +365,23 @@ async def test_settle_wait_follows_a_sequence_but_not_a_normal_job() -> None:
     await client.send([Command.POWER])
     await client.stop()
     assert sleeps.calls == [0.5, 0.5, 0.5, 0.5, 7.0, 0.5]
+
+
+async def test_caller_continues_before_the_next_job_sends() -> None:
+    log: list[str] = []
+    client = make_client(
+        FakeConnector(FakeBleakClient()), on_sent=lambda command: log.append(command.name), sleep=Sleeps()
+    )
+    await client.start()
+
+    async def first() -> None:
+        await client.send([Command.POWER])
+        log.append("first resumed")
+
+    jobs = [asyncio.create_task(first()), asyncio.create_task(client.send([Command.RED]))]
+    await asyncio.gather(*jobs)
+    await client.stop()
+    assert log == ["POWER", "first resumed", "RED"]
 
 
 async def test_idle_timeout_disconnects_in_on_demand_mode() -> None:

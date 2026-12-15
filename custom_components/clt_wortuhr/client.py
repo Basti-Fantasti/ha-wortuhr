@@ -215,6 +215,9 @@ class CltClient:
                     self._resolve_error(job, CltConnectionError(str(err), sent=job.sent))
                 finally:
                     self._current = None
+                # Let the caller continue before the next job writes anything:
+                # it may set the assumed state from this job's result.
+                await asyncio.sleep(0)
                 if job.sequence:
                     await self._sleep(self._settle)
             self._arm_idle_timer()

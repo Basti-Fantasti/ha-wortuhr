@@ -17,7 +17,7 @@ from .protocol import Command
 
 @dataclass(frozen=True, kw_only=True)
 class CltButtonDescription(ButtonEntityDescription):
-    """Button bound to one remote key."""
+    """Button bound to one remote key. CltEntity sets the translation key from key."""
 
     command: Command
 
@@ -25,16 +25,13 @@ class CltButtonDescription(ButtonEntityDescription):
 def _main(
     key: str, command: Command, icon: str, category: EntityCategory | None = None
 ) -> CltButtonDescription:
-    return CltButtonDescription(
-        key=key, translation_key=key, command=command, icon=icon, entity_category=category
-    )
+    return CltButtonDescription(key=key, command=command, icon=icon, entity_category=category)
 
 
 def _raw(command: Command) -> CltButtonDescription:
     key = f"raw_{command.name.lower()}"
     return CltButtonDescription(
         key=key,
-        translation_key=key,
         command=command,
         icon="mdi:remote",
         entity_registry_enabled_default=False,
