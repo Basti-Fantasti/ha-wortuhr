@@ -1,4 +1,4 @@
-import type { HassEntity, HomeAssistant } from "./types";
+import type { HassEntity, HomeAssistant, LocalizeFunc } from "./types";
 
 /** Replaced by the version from manifest.json when rollup builds the bundle. */
 declare const __CARD_VERSION__: string;
@@ -132,17 +132,36 @@ interface ServiceError {
   translation_placeholders?: Record<string, unknown>;
 }
 
-/** Message for a failed service call: translated exception, raw message, generic text. */
-export function errorText(hass: HomeAssistant | undefined, err: unknown): string {
+/**
+ * Message for a failed service call: translated exception, raw message, generic text.
+ * loaded is the localize function from loadBackendTranslation; it is asked when hass.localize
+ * does not know the exception yet.
+ */
+export function errorText(hass: HomeAssistant | undefined, err: unknown, loaded?: LocalizeFunc): string {
   const e = (err ?? {}) as ServiceError;
-  if (e.translation_key && hass?.localize) {
-    const text = hass.localize(
-      `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`,
-      e.translation_placeholders,
-    );
-    if (text) return text;
+  if (e.translation_key) {
+    const key = `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`;
+    for (const localize of [hass?.localize, loaded]) {
+      const text = localize?.(key, e.translation_placeholders);
+      if (text) return text;
+    }
   }
   return e.message || t(hass, "error_unknown");
+}
+
+/**
+ * Error texts of one card. The frontend loads exception translations only on request,
+ * so the first error loads those of the integration; later errors reuse the result.
+ */
+export class ErrorTexts {
+  private _loaded?: Promise<LocalizeFunc | undefined>;
+
+  async text(hass: HomeAssistant | undefined, err: unknown): Promise<string> {
+    if (hass?.loadBackendTranslation && !this._loaded) {
+      this._loaded = hass.loadBackendTranslation("exceptions", DOMAIN).catch(() => undefined);
+    }
+    return errorText(hass, err, await this._loaded);
+  }
 }
 
 const TEXT: Record<string, Record<string, string>> = {

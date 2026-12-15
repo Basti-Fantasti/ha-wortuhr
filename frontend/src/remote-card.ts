@@ -5,13 +5,13 @@ import {
   COLORS,
   DOMAIN,
   EntityCache,
+  ErrorTexts,
   REGIONS,
   TRANSITIONS,
   type ClockEntities,
   accentOf,
   colorOf,
   deviceName,
-  errorText,
   firstClockDevice,
   hassChanged,
   isAvailable,
@@ -52,6 +52,7 @@ export class CltWortuhrRemoteCard extends LitElement {
   private _busy: ReadonlySet<string> = new Set();
   private _error?: string;
   private _errorTimer?: number;
+  private _errorTexts = new ErrorTexts();
   private _lookup = new EntityCache();
 
   static getConfigElement(): HTMLElement {
@@ -126,7 +127,7 @@ export class CltWortuhrRemoteCard extends LitElement {
       await this.hass.callService(domain, service, data, undefined, false);
       return true;
     } catch (err) {
-      this._showError(err);
+      await this._showError(err);
       return false;
     } finally {
       const next = new Set(this._busy);
@@ -135,8 +136,8 @@ export class CltWortuhrRemoteCard extends LitElement {
     }
   }
 
-  private _showError(err: unknown): void {
-    this._error = errorText(this.hass, err);
+  private async _showError(err: unknown): Promise<void> {
+    this._error = await this._errorTexts.text(this.hass, err);
     window.clearTimeout(this._errorTimer);
     this._errorTimer = window.setTimeout(() => (this._error = undefined), ERROR_TIMEOUT_MS);
   }

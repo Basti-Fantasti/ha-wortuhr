@@ -6239,13 +6239,17 @@ export interface HassDevice {
   name_by_user?: string | null;
 }
 
+export type LocalizeFunc = (key: string, values?: Record<string, unknown>) => string;
+
 export interface HomeAssistant {
   states: Record<string, HassEntity>;
   entities: Record<string, HassEntityRegistryEntry>;
   devices: Record<string, HassDevice>;
   language: string;
   themes?: unknown;
-  localize(key: string, values?: Record<string, unknown>): string;
+  localize: LocalizeFunc;
+  /** Loads backend translations of a category; resolves to a localize function that knows them. */
+  loadBackendTranslation?(category: string, integration?: string | string[], configFlow?: boolean): Promise<LocalizeFunc>;
   callService(
     domain: string,
     service: string,
@@ -6267,7 +6271,7 @@ export interface CardConfig {
 **Step 5: `src/model.ts`**
 
 ```ts
-import type { HassEntity, HomeAssistant } from "./types";
+import type { HassEntity, HomeAssistant, LocalizeFunc } from "./types";
 
 /** Replaced by the version from manifest.json when rollup builds the bundle. */
 declare const __CARD_VERSION__: string;
@@ -6401,17 +6405,36 @@ interface ServiceError {
   translation_placeholders?: Record<string, unknown>;
 }
 
-/** Message for a failed service call: translated exception, raw message, generic text. */
-export function errorText(hass: HomeAssistant | undefined, err: unknown): string {
+/**
+ * Message for a failed service call: translated exception, raw message, generic text.
+ * loaded is the localize function from loadBackendTranslation; it is asked when hass.localize
+ * does not know the exception yet.
+ */
+export function errorText(hass: HomeAssistant | undefined, err: unknown, loaded?: LocalizeFunc): string {
   const e = (err ?? {}) as ServiceError;
-  if (e.translation_key && hass?.localize) {
-    const text = hass.localize(
-      `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`,
-      e.translation_placeholders,
-    );
-    if (text) return text;
+  if (e.translation_key) {
+    const key = `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`;
+    for (const localize of [hass?.localize, loaded]) {
+      const text = localize?.(key, e.translation_placeholders);
+      if (text) return text;
+    }
   }
   return e.message || t(hass, "error_unknown");
+}
+
+/**
+ * Error texts of one card. The frontend loads exception translations only on request,
+ * so the first error loads those of the integration; later errors reuse the result.
+ */
+export class ErrorTexts {
+  private _loaded?: Promise<LocalizeFunc | undefined>;
+
+  async text(hass: HomeAssistant | undefined, err: unknown): Promise<string> {
+    if (hass?.loadBackendTranslation && !this._loaded) {
+      this._loaded = hass.loadBackendTranslation("exceptions", DOMAIN).catch(() => undefined);
+    }
+    return errorText(hass, err, await this._loaded);
+  }
 }
 
 const TEXT: Record<string, Record<string, string>> = {
@@ -6531,13 +6554,13 @@ import {
   COLORS,
   DOMAIN,
   EntityCache,
+  ErrorTexts,
   REGIONS,
   TRANSITIONS,
   type ClockEntities,
   accentOf,
   colorOf,
   deviceName,
-  errorText,
   firstClockDevice,
   hassChanged,
   isAvailable,
@@ -6578,6 +6601,7 @@ export class CltWortuhrRemoteCard extends LitElement {
   private _busy: ReadonlySet<string> = new Set();
   private _error?: string;
   private _errorTimer?: number;
+  private _errorTexts = new ErrorTexts();
   private _lookup = new EntityCache();
 
   static getConfigElement(): HTMLElement {
@@ -6652,7 +6676,7 @@ export class CltWortuhrRemoteCard extends LitElement {
       await this.hass.callService(domain, service, data, undefined, false);
       return true;
     } catch (err) {
-      this._showError(err);
+      await this._showError(err);
       return false;
     } finally {
       const next = new Set(this._busy);
@@ -6661,8 +6685,8 @@ export class CltWortuhrRemoteCard extends LitElement {
     }
   }
 
-  private _showError(err: unknown): void {
-    this._error = errorText(this.hass, err);
+  private async _showError(err: unknown): Promise<void> {
+    this._error = await this._errorTexts.text(this.hass, err);
     window.clearTimeout(this._errorTimer);
     this._errorTimer = window.setTimeout(() => (this._error = undefined), ERROR_TIMEOUT_MS);
   }
@@ -7321,10 +7345,10 @@ import { LitElement, css, html, nothing, type PropertyValues } from "lit";
 import type { CardConfig, HomeAssistant } from "./types";
 import {
   EntityCache,
+  ErrorTexts,
   accentOf,
   colorOf,
   deviceName,
-  errorText,
   firstClockDevice,
   hassChanged,
   isAvailable,
@@ -7563,6 +7587,7 @@ export class CltWortuhrTileCard extends LitElement {
   private _busy = false;
   private _error?: string;
   private _errorTimer?: number;
+  private _errorTexts = new ErrorTexts();
   private _dialog?: CltWortuhrDialog;
   private _lookup = new EntityCache();
 
@@ -7652,7 +7677,7 @@ export class CltWortuhrTileCard extends LitElement {
     try {
       await this._hass.callService("light", on ? "turn_off" : "turn_on", { entity_id: lightId }, undefined, false);
     } catch (err) {
-      this._error = errorText(this._hass, err);
+      this._error = await this._errorTexts.text(this._hass, err);
       window.clearTimeout(this._errorTimer);
       this._errorTimer = window.setTimeout(() => (this._error = undefined), ERROR_TIMEOUT_MS);
     } finally {

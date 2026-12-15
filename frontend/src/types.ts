@@ -17,13 +17,17 @@ export interface HassDevice {
   name_by_user?: string | null;
 }
 
+export type LocalizeFunc = (key: string, values?: Record<string, unknown>) => string;
+
 export interface HomeAssistant {
   states: Record<string, HassEntity>;
   entities: Record<string, HassEntityRegistryEntry>;
   devices: Record<string, HassDevice>;
   language: string;
   themes?: unknown;
-  localize(key: string, values?: Record<string, unknown>): string;
+  localize: LocalizeFunc;
+  /** Loads backend translations of a category; resolves to a localize function that knows them. */
+  loadBackendTranslation?(category: string, integration?: string | string[], configFlow?: boolean): Promise<LocalizeFunc>;
   callService(
     domain: string,
     service: string,

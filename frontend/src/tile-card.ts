@@ -2,10 +2,10 @@ import { LitElement, css, html, nothing, type PropertyValues } from "lit";
 import type { CardConfig, HomeAssistant } from "./types";
 import {
   EntityCache,
+  ErrorTexts,
   accentOf,
   colorOf,
   deviceName,
-  errorText,
   firstClockDevice,
   hassChanged,
   isAvailable,
@@ -244,6 +244,7 @@ export class CltWortuhrTileCard extends LitElement {
   private _busy = false;
   private _error?: string;
   private _errorTimer?: number;
+  private _errorTexts = new ErrorTexts();
   private _dialog?: CltWortuhrDialog;
   private _lookup = new EntityCache();
 
@@ -333,7 +334,7 @@ export class CltWortuhrTileCard extends LitElement {
     try {
       await this._hass.callService("light", on ? "turn_off" : "turn_on", { entity_id: lightId }, undefined, false);
     } catch (err) {
-      this._error = errorText(this._hass, err);
+      this._error = await this._errorTexts.text(this._hass, err);
       window.clearTimeout(this._errorTimer);
       this._errorTimer = window.setTimeout(() => (this._error = undefined), ERROR_TIMEOUT_MS);
     } finally {
