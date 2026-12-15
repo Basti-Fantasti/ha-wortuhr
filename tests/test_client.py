@@ -469,3 +469,61 @@ async def test_stop_lets_a_running_idle_disconnect_finish() -> None:
     release.set()
     await stopping
     assert log == ["connect", "disconnect-start", "disconnect-end"]
+
+
+async def test_keep_connected_connects_on_start() -> None:
+    connector = FakeConnector(FakeBleakClient())
+    client = CltClient("BT150095", lambda: "dev", command_delay=0, keep_connected=True, connector=connector)
+    await client.start()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert client.connected
+    await client.stop()
+    assert not client.connected
+
+
+async def test_disconnect_triggers_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("custom_components.clt_wortuhr.client.BACKOFF_MIN", 0)
+    fake = FakeBleakClient()
+    captured = {}
+
+    async def connector(device, disconnected_callback):
+        captured["cb"] = disconnected_callback
+        fake.is_connected = True
+        captured["count"] = captured.get("count", 0) + 1
+        return fake
+
+    client = CltClient("BT150095", lambda: "dev", command_delay=0, keep_connected=True, connector=connector)
+    client._backoff = 0
+    await client.start()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    fake.is_connected = False
+    captured["cb"](fake)
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert captured["count"] == 2
+    assert client.connected
+    await client.stop()
+
+
+async def test_poke_skips_backoff_sleep() -> None:
+    attempts = {"n": 0}
+    fake = FakeBleakClient()
+
+    async def connector(device, disconnected_callback):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise BleakError("not there")
+        return fake
+
+    client = CltClient("BT150095", lambda: "dev", command_delay=0, keep_connected=True, connector=connector)
+    await client.start()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not client.connected  # first attempt failed, loop sleeps BACKOFF
+    client.poke()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert client.connected
+    await client.stop()
