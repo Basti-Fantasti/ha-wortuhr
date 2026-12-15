@@ -17,6 +17,7 @@ import {
   isAvailable,
   regionLabel,
   t,
+  transitionLabel,
 } from "./model";
 
 const ERROR_TIMEOUT_MS = 6000;
@@ -286,7 +287,7 @@ export class CltWortuhrRemoteCard extends LitElement {
             <div class="panel row four">
               ${TRANSITIONS.map((option) =>
                 this._key(`transition_${option}`, {
-                  text: option[0].toUpperCase() + option.slice(1),
+                  text: transitionLabel(option),
                   pressed: transition === option,
                   missing: !ents.transition,
                   run: () =>
@@ -395,7 +396,9 @@ export class CltWortuhrRemoteCard extends LitElement {
           >${t(this.hass, "transition")}
           <select name="transition">
             ${unchanged}
-            ${TRANSITIONS.map((o) => html`<option value=${o} ?selected=${o === transition}>${o}</option>`)}
+            ${TRANSITIONS.map(
+              (o) => html`<option value=${o} ?selected=${o === transition}>${transitionLabel(o)}</option>`,
+            )}
           </select>
         </label>
         <label class="field"

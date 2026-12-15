@@ -6276,6 +6276,11 @@ export const COLORS: ClockColor[] = [
 
 export const TRANSITIONS = ["normal", "fade", "matrix", "slide"] as const;
 
+/** Label of a transition option: "fade" -> "Fade". */
+export function transitionLabel(option: string): string {
+  return option[0].toUpperCase() + option.slice(1);
+}
+
 /** Options of the region select, in the order the clock cycles through them. */
 export const REGIONS = ["de", "de_sw", "de_ba", "de_sa", "ch", "ch_x", "en", "fr", "it", "nl", "es"] as const;
 
@@ -6517,6 +6522,7 @@ import {
   isAvailable,
   regionLabel,
   t,
+  transitionLabel,
 } from "./model";
 
 const ERROR_TIMEOUT_MS = 6000;
@@ -6786,7 +6792,7 @@ export class CltWortuhrRemoteCard extends LitElement {
             <div class="panel row four">
               ${TRANSITIONS.map((option) =>
                 this._key(`transition_${option}`, {
-                  text: option[0].toUpperCase() + option.slice(1),
+                  text: transitionLabel(option),
                   pressed: transition === option,
                   missing: !ents.transition,
                   run: () =>
@@ -6895,7 +6901,9 @@ export class CltWortuhrRemoteCard extends LitElement {
           >${t(this.hass, "transition")}
           <select name="transition">
             ${unchanged}
-            ${TRANSITIONS.map((o) => html`<option value=${o} ?selected=${o === transition}>${o}</option>`)}
+            ${TRANSITIONS.map(
+              (o) => html`<option value=${o} ?selected=${o === transition}>${transitionLabel(o)}</option>`,
+            )}
           </select>
         </label>
         <label class="field"

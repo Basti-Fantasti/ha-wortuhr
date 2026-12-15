@@ -25,6 +25,11 @@ export const COLORS: ClockColor[] = [
 
 export const TRANSITIONS = ["normal", "fade", "matrix", "slide"] as const;
 
+/** Label of a transition option: "fade" -> "Fade". */
+export function transitionLabel(option: string): string {
+  return option[0].toUpperCase() + option.slice(1);
+}
+
 /** Options of the region select, in the order the clock cycles through them. */
 export const REGIONS = ["de", "de_sw", "de_ba", "de_sa", "ch", "ch_x", "en", "fr", "it", "nl", "es"] as const;
 
