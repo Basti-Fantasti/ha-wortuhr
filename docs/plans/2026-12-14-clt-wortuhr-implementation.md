@@ -157,6 +157,7 @@ import pytest
 
 from custom_components.clt_wortuhr.protocol import (
     COLOR_HS,
+    REGIONS,
     Command,
     brightness_to_level,
     encode,
@@ -212,16 +213,27 @@ def test_color_table_has_seven_colors() -> None:
 
 @pytest.mark.parametrize(
     ("brightness", "steps", "level"),
-    [(255, 10, 10), (1, 10, 1), (128, 10, 5), (0, 10, 1), (255, 4, 4)],
+    [(255, 10, 10), (1, 10, 2), (0, 10, 2), (128, 10, 6), (255, 4, 4), (1, 4, 2), (1, 3, 2), (255, 3, 3)],
 )
-def test_brightness_to_level(brightness: int, steps: int, level: int) -> None:
+def test_brightness_to_level_skips_dark_minimum(brightness: int, steps: int, level: int) -> None:
+    # Level 1 is the darkest position, where the letters are off.
     assert brightness_to_level(brightness, steps) == level
 
 
+def test_level_to_brightness_of_dark_minimum() -> None:
+    assert level_to_brightness(1, 10) == 1
+
+
 def test_level_to_brightness_round_trip() -> None:
-    for steps in (4, 10, 16):
-        for level in range(1, steps + 1):
+    for steps in (3, 4, 10, 16):
+        assert level_to_brightness(2, steps) == 1
+        assert level_to_brightness(steps, steps) == 255
+        for level in range(2, steps + 1):
             assert brightness_to_level(level_to_brightness(level, steps), steps) == level
+
+
+def test_regions_in_clock_order() -> None:
+    assert REGIONS == ("DE", "DE_SW", "DE_BA", "DE_SA", "CH", "CH_X", "EN", "FR", "IT", "NL", "ES")
 
 
 @pytest.mark.parametrize("name", ["BT150095", "BT22191", "BT22191\r\n", "BT0"])
@@ -265,6 +277,11 @@ CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
 NAME_PATTERN = re.compile(r"BT\d")
 
 WHITE_SATURATION_LIMIT = 25.0
+
+# Settings behind the REGION key, in the order the clock cycles through them.
+# The first press only shows the current one; each further press within about
+# 1.5 s moves on by one.
+REGIONS: tuple[str, ...] = ("DE", "DE_SW", "DE_BA", "DE_SA", "CH", "CH_X", "EN", "FR", "IT", "NL", "ES")
 
 
 class Command(Enum):
@@ -345,13 +362,20 @@ def nearest_color(hue: float, saturation: float) -> Command:
 
 
 def brightness_to_level(brightness: int, steps: int) -> int:
-    """Map HA brightness (0-255) to a clock level (1..steps)."""
-    return max(1, min(steps, round(brightness / 255 * steps)))
+    """Map HA brightness (0-255) to a visible clock level (2..steps).
+
+    Level 1 is the darkest position, where the letters are off. A light that
+    is on must stay readable, so HA brightness never maps to it. Needs steps >= 3.
+    """
+    visible = steps - 2
+    return max(2, min(steps, 2 + round((brightness - 1) * visible / 254)))
 
 
 def level_to_brightness(level: int, steps: int) -> int:
     """Map a clock level (1..steps) to HA brightness (1-255)."""
-    return max(1, round(level / steps * 255))
+    if level <= 2:
+        return 1
+    return 1 + round((level - 2) * 254 / (steps - 2))
 
 
 def is_clock_name(name: str) -> bool:
@@ -693,21 +717,24 @@ git commit -m "Add hardware test protocol for CLT clocks"
 
 ---
 
-### Task 5: CHECKPOINT Hardwaretest
+### Task 5: CHECKPOINT Hardwaretest (erledigt)
 
-**Stop hier.** Der Nutzer führt `docs/hardware-test.md` an der Uhr aus und trägt die Ergebnisse ein.
+Durchgeführt am 2026-12-15 an `BT22191`. Die Ergebnisse stehen in `docs/hardware-test.md`, eine
+Zusammenfassung im Design unter „Ergebnisse Hardwaretest“. Die Defaults bleiben: 10 Helligkeitsstufen,
+150 ms Befehlspause.
 
-Danach:
-1. Ergebnisse gemeinsam durchgehen.
-2. Weicht etwas vom Design ab (Helligkeit springt am Ende um, die Uhr sendet Notifications, Farbe schaltet
-   ein), erst das Design und dann die betroffenen Tasks dieses Plans anpassen.
-3. Die Werte aus der Ergebnistabelle in Task 9 (`const.py`) und ggf. Task 6 übernehmen.
-4. `docs/hardware-test.md` mit den Ergebnissen committen:
-
-```bash
-git add docs/hardware-test.md
-git commit -m "Record hardware test results"
-```
+Folgende Punkte dieses Plans wurden deshalb angepasst:
+- Task 2: Helligkeit aus HA landet immer auf Stufe 2..steps, denn die unterste Stufe schaltet die
+  Buchstaben aus. Neu ist das Tupel `REGIONS` mit den 11 Einträgen der Region-Taste.
+- Task 6: `seconds` ist kein Zustand mehr. Bei ausgeschalteter Uhr ändert nur `POWER` etwas,
+  heller/dunkler nur bei LDR = manuell. Ein einzelner Druck auf LDR oder REGION zeigt nur an.
+  Neu sind `region`, `plan_ldr` (2 × LDR) und `plan_region`.
+- Task 9: `CONF_INITIAL_SECONDS` entfällt, `CONF_INITIAL_REGION` kommt dazu. Befehlspause höchstens
+  1000 ms, damit LDR- und REGION-Folgen im Fenster von ~1,5 s bleiben.
+- Task 11–14: Helligkeit setzen schaltet LDR vorher auf manuell. LDR ist ein Schalter mit
+  Doppeldruck, die Region eine Auswahlliste, `seconds` eine Taste.
+- Task 15–16, 18–21: Region statt Sekunden in Service, Config Flow und Karten.
+- Task 25: Abnahmeliste erweitert.
 
 ---
 
@@ -727,11 +754,15 @@ den angenommenen Zustand verändert.
 ```python
 """Tests for the assumed state model."""
 
+import pytest
+
 from custom_components.clt_wortuhr.protocol import Command
 from custom_components.clt_wortuhr.state import (
     ClockState,
     apply,
+    plan_ldr,
     plan_level,
+    plan_region,
     plan_toggle,
 )
 
@@ -749,12 +780,45 @@ def test_plan_level_minimum() -> None:
     assert plan_level(level=1, steps=4) == [Command.DARKER] * 6
 
 
-def test_apply_toggles() -> None:
-    state = ClockState(power=True, ldr=False, seconds=False)
-    state = apply(state, Command.POWER, steps=10)
-    state = apply(state, Command.LDR, steps=10)
-    state = apply(state, Command.SECONDS, steps=10)
-    assert (state.power, state.ldr, state.seconds) == (False, True, True)
+def test_plan_ldr_presses_twice_on_change() -> None:
+    # The first press only shows the current setting, the second one switches.
+    assert plan_ldr(current=False, target=False) == []
+    assert plan_ldr(current=True, target=True) == []
+    assert plan_ldr(current=True, target=False) == [Command.LDR, Command.LDR]
+    assert plan_ldr(current=False, target=True) == [Command.LDR, Command.LDR]
+
+
+@pytest.mark.parametrize(
+    ("current", "target", "presses"),
+    [("DE", "DE_SW", 2), ("ES", "DE", 2), ("DE", "ES", 11), ("DE", "FR", 8)],
+)
+def test_plan_region_counts_presses(current: str, target: str, presses: int) -> None:
+    # One press to show the current region, then one per step forward.
+    assert plan_region(current=current, target=target) == [Command.REGION] * presses
+
+
+def test_plan_region_same_region_sends_nothing() -> None:
+    assert plan_region(current="CH_X", target="CH_X") == []
+
+
+def test_apply_power_toggles() -> None:
+    state = apply(ClockState(power=True), Command.POWER, steps=10)
+    assert state.power is False
+    assert apply(state, Command.POWER, steps=10).power is True
+
+
+def test_apply_ignores_everything_but_power_while_off() -> None:
+    state = ClockState(power=False, color=Command.DARK_BLUE, level=5)
+    assert apply(state, Command.RED, steps=10) == state
+    assert apply(state, Command.FADE, steps=10) == state
+    assert apply(state, Command.DARKER, steps=10) == state
+
+
+def test_apply_ignores_show_only_keys() -> None:
+    # LDR and REGION only show the setting when pressed once, SECONDS only shows the seconds.
+    state = ClockState(ldr=True, region="CH")
+    for command in (Command.LDR, Command.REGION, Command.SECONDS, Command.MODE, Command.TIME):
+        assert apply(state, command, steps=10) == state
 
 
 def test_apply_color_and_transition() -> None:
@@ -775,19 +839,37 @@ def test_apply_brightness_unknown_stays_unknown() -> None:
     assert apply(ClockState(level=None), Command.BRIGHTER, steps=10).level is None
 
 
+def test_apply_brightness_ignored_with_automatic_ldr() -> None:
+    state = ClockState(level=5, ldr=True)
+    assert apply(state, Command.BRIGHTER, steps=10) == state
+    assert apply(state, Command.DARKER, steps=10) == state
+
+
 def test_apply_ignores_time_keys() -> None:
     state = ClockState()
     assert apply(state, Command.HOUR_PLUS, steps=10) == state
 
 
 def test_round_trip_dict() -> None:
-    state = ClockState(power=False, color=Command.PINK, level=3, transition=Command.FADE, ldr=True)
+    state = ClockState(
+        power=False, color=Command.PINK, level=3, transition=Command.FADE, ldr=True, region="CH_X"
+    )
     assert ClockState.from_dict(state.to_dict()) == state
 
 
+def test_region_is_stored_as_string() -> None:
+    assert ClockState(region="NL").to_dict()["region"] == "NL"
+
+
 def test_from_dict_ignores_garbage() -> None:
-    state = ClockState.from_dict({"color": "NOPE", "transition": None, "level": "x"})
+    state = ClockState.from_dict(
+        {"color": "NOPE", "transition": None, "level": "x", "region": "XX", "seconds": True}
+    )
     assert state == ClockState()
+
+
+def test_from_dict_missing_region_is_de() -> None:
+    assert ClockState.from_dict({"power": True}).region == "DE"
 ```
 
 **Step 2: Test laufen lassen**
@@ -809,26 +891,26 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
-from .protocol import COLOR_HS, TRANSITION_COMMANDS, Command
+from .protocol import COLOR_HS, REGIONS, TRANSITION_COMMANDS, Command
 
 COLOR_COMMANDS: frozenset[Command] = frozenset({*COLOR_HS, Command.RAINBOW})
-_TOGGLE_FIELDS: dict[Command, str] = {
-    Command.POWER: "power",
-    Command.LDR: "ldr",
-    Command.SECONDS: "seconds",
-}
+DEFAULT_REGION = REGIONS[0]
 
 
 @dataclass(frozen=True)
 class ClockState:
-    """What Home Assistant assumes the clock currently shows."""
+    """What Home Assistant assumes the clock currently shows.
+
+    ldr is True when the light sensor controls the brightness (clock shows "A")
+    and False for manual brightness ("M"). region is one of REGIONS.
+    """
 
     power: bool = True
     color: Command = Command.WHITE
     level: int | None = None
     transition: Command = Command.NORMAL
     ldr: bool = False
-    seconds: bool = False
+    region: str = DEFAULT_REGION
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for storage."""
@@ -844,19 +926,42 @@ class ClockState:
         color = Command.__members__.get(str(data.get("color")), default.color)
         transition = Command.__members__.get(str(data.get("transition")), default.transition)
         level = data.get("level")
+        region = data.get("region")
+        # Older versions stored a "seconds" toggle. It is ignored.
         return cls(
             power=bool(data.get("power", default.power)),
             color=color if color in COLOR_COMMANDS else default.color,
             level=level if isinstance(level, int) and level > 0 else None,
             transition=transition if transition in TRANSITION_COMMANDS else default.transition,
             ldr=bool(data.get("ldr", default.ldr)),
-            seconds=bool(data.get("seconds", default.seconds)),
+            region=region if region in REGIONS else default.region,
         )
 
 
 def plan_toggle(*, current: bool, target: bool, command: Command) -> list[Command]:
     """Commands to bring a toggle from current to target."""
     return [] if current == target else [command]
+
+
+def plan_ldr(*, current: bool, target: bool) -> list[Command]:
+    """Commands to switch the light sensor between automatic and manual.
+
+    The first LDR press only shows the current setting, the second one
+    within about 1.5 s switches it.
+    """
+    return [] if current == target else [Command.LDR, Command.LDR]
+
+
+def plan_region(*, current: str, target: str) -> list[Command]:
+    """Commands to move the REGION setting from current to target.
+
+    The first press only shows the current region, each further press within
+    about 1.5 s moves one entry forward. The list wraps around.
+    """
+    if current == target:
+        return []
+    forward = (REGIONS.index(target) - REGIONS.index(current)) % len(REGIONS)
+    return [Command.REGION] * (1 + forward)
 
 
 def plan_level(*, level: int, steps: int) -> list[Command]:
@@ -869,16 +974,26 @@ def plan_level(*, level: int, steps: int) -> list[Command]:
 
 
 def apply(state: ClockState, command: Command, *, steps: int) -> ClockState:
-    """Return the state after the clock executed command."""
-    if field := _TOGGLE_FIELDS.get(command):
-        return replace(state, **{field: not getattr(state, field)})
+    """Return the state after the clock executed a single command.
+
+    While the clock is off it ignores every key but POWER. BRIGHTER and DARKER
+    only work with manual brightness. A single LDR or REGION press only shows
+    the setting, SECONDS only shows the seconds for a moment, MODE and TIME
+    open and close a menu: none of them changes the assumed state.
+    """
+    if command is Command.POWER:
+        return replace(state, power=not state.power)
+    if not state.power:
+        return state
     if command in COLOR_COMMANDS:
         return replace(state, color=command)
     if command in TRANSITION_COMMANDS:
         return replace(state, transition=command)
-    if state.level is not None and command is Command.BRIGHTER:
+    if state.ldr or state.level is None:
+        return state
+    if command is Command.BRIGHTER:
         return replace(state, level=min(steps, state.level + 1))
-    if state.level is not None and command is Command.DARKER:
+    if command is Command.DARKER:
         return replace(state, level=max(1, state.level - 1))
     return state
 ```
@@ -1483,11 +1598,21 @@ CONF_COMMAND_DELAY_MS: Final = "command_delay_ms"
 CONF_KEEP_CONNECTED: Final = "keep_connected"
 CONF_INITIAL_POWER: Final = "initial_power"
 CONF_INITIAL_LDR: Final = "initial_ldr"
-CONF_INITIAL_SECONDS: Final = "initial_seconds"
+CONF_INITIAL_REGION: Final = "initial_region"
 
 DEFAULT_BRIGHTNESS_STEPS: Final = 10
 DEFAULT_COMMAND_DELAY_MS: Final = 150
 DEFAULT_KEEP_CONNECTED: Final = True
+DEFAULT_INITIAL_REGION: Final = "DE"
+
+# Level 1 switches the letters off, HA brightness maps to 2..steps.
+MIN_BRIGHTNESS_STEPS: Final = 3
+MAX_BRIGHTNESS_STEPS: Final = 64
+# The hardware test lost commands below about 60 ms. LDR and REGION need
+# several presses, each within about 1.5 s of the previous one, so the pause
+# must stay well below that window.
+MIN_COMMAND_DELAY_MS: Final = 20
+MAX_COMMAND_DELAY_MS: Final = 1000
 
 IDENTIFY_TOGGLES: Final = 4
 IDENTIFY_DELAY: Final = 1.0
@@ -1528,8 +1653,11 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
         "description": "The clock cannot report its state. Tell Home Assistant what it shows right now.",
         "data": {
           "initial_power": "Clock is on",
-          "initial_ldr": "Light sensor is active",
-          "initial_seconds": "Seconds are shown"
+          "initial_ldr": "Light sensor is active (brightness automatic)",
+          "initial_region": "Region"
+        },
+        "data_description": {
+          "initial_region": "Language setting of the clock. Press the REGION key on the remote once to see it."
         }
       }
     },
@@ -1548,7 +1676,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
           "keep_connected": "Keep connection open"
         },
         "data_description": {
-          "brightness_steps": "Number of brightness levels of the clock, including the lowest.",
+          "brightness_steps": "Number of brightness levels of the clock, including the lowest, which switches the letters off.",
+          "command_delay_ms": "Commands got lost below about 60 ms. At most 1000 ms, because light sensor and region changes need several key presses in quick succession.",
           "keep_connected": "Off: connect only when sending, disconnect after 30 seconds."
         }
       }
@@ -1564,16 +1693,22 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
       "transition": {
         "name": "Transition",
         "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+      },
+      "region": {
+        "name": "Region",
+        "state": {
+          "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
+          "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
+        }
       }
     },
     "switch": {
-      "ldr": { "name": "Light sensor" },
-      "seconds": { "name": "Seconds" }
+      "ldr": { "name": "Light sensor (automatic brightness)" }
     },
     "button": {
       "time": { "name": "Time" },
-      "region": { "name": "Region" },
       "mode": { "name": "Mode" },
+      "seconds": { "name": "Show seconds" },
       "hour_plus": { "name": "Hour up" },
       "hour_minus": { "name": "Hour down" },
       "minute_plus": { "name": "Minute up" },
@@ -1593,8 +1728,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
       "raw_fade": { "name": "Raw fade" },
       "raw_matrix": { "name": "Raw matrix" },
       "raw_slide": { "name": "Raw slide" },
-      "raw_ldr": { "name": "Raw light sensor toggle" },
-      "raw_seconds": { "name": "Raw seconds toggle" }
+      "raw_ldr": { "name": "Raw light sensor key" },
+      "raw_region": { "name": "Raw region key" }
     }
   },
   "exceptions": {
@@ -1611,8 +1746,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
         "color": { "name": "Color", "description": "Current color." },
         "brightness_level": { "name": "Brightness level", "description": "Current level, 1 is the lowest." },
         "transition": { "name": "Transition", "description": "Current transition." },
-        "ldr": { "name": "Light sensor", "description": "Light sensor is active." },
-        "seconds": { "name": "Seconds", "description": "Seconds are shown." }
+        "ldr": { "name": "Light sensor", "description": "Light sensor controls the brightness (automatic)." },
+        "region": { "name": "Region", "description": "Current region (language setting)." }
       }
     }
   }
@@ -1647,8 +1782,11 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
         "description": "Die Uhr kann ihren Zustand nicht melden. Gib an, was sie gerade zeigt.",
         "data": {
           "initial_power": "Uhr ist an",
-          "initial_ldr": "Lichtsensor ist aktiv",
-          "initial_seconds": "Sekunden werden angezeigt"
+          "initial_ldr": "Lichtsensor ist aktiv (Helligkeit automatisch)",
+          "initial_region": "Region"
+        },
+        "data_description": {
+          "initial_region": "Spracheinstellung der Uhr. Ein Druck auf REGION an der Fernbedienung zeigt sie an."
         }
       }
     },
@@ -1667,7 +1805,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
           "keep_connected": "Verbindung halten"
         },
         "data_description": {
-          "brightness_steps": "Anzahl der Helligkeitsstufen der Uhr, die niedrigste mitgezählt.",
+          "brightness_steps": "Anzahl der Helligkeitsstufen der Uhr, mitgezählt die niedrigste, bei der die Buchstaben aus sind.",
+          "command_delay_ms": "Unter etwa 60 ms gingen Befehle verloren. Höchstens 1000 ms, weil Lichtsensor und Region mehrere schnelle Tastendrücke brauchen.",
           "keep_connected": "Aus: nur zum Senden verbinden, nach 30 Sekunden trennen."
         }
       }
@@ -1683,16 +1822,22 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
       "transition": {
         "name": "Übergang",
         "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+      },
+      "region": {
+        "name": "Region",
+        "state": {
+          "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
+          "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
+        }
       }
     },
     "switch": {
-      "ldr": { "name": "Lichtsensor" },
-      "seconds": { "name": "Sekunden" }
+      "ldr": { "name": "Lichtsensor (automatische Helligkeit)" }
     },
     "button": {
       "time": { "name": "Zeit" },
-      "region": { "name": "Region" },
       "mode": { "name": "Mode" },
+      "seconds": { "name": "Sekunden anzeigen" },
       "hour_plus": { "name": "Stunde vor" },
       "hour_minus": { "name": "Stunde zurück" },
       "minute_plus": { "name": "Minute vor" },
@@ -1712,8 +1857,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
       "raw_fade": { "name": "Roh: Fade" },
       "raw_matrix": { "name": "Roh: Matrix" },
       "raw_slide": { "name": "Roh: Slide" },
-      "raw_ldr": { "name": "Roh: Lichtsensor umschalten" },
-      "raw_seconds": { "name": "Roh: Sekunden umschalten" }
+      "raw_ldr": { "name": "Roh: Lichtsensor-Taste" },
+      "raw_region": { "name": "Roh: Region-Taste" }
     }
   },
   "exceptions": {
@@ -1730,8 +1875,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
         "color": { "name": "Farbe", "description": "Aktuelle Farbe." },
         "brightness_level": { "name": "Helligkeitsstufe", "description": "Aktuelle Stufe, 1 ist die niedrigste." },
         "transition": { "name": "Übergang", "description": "Aktueller Übergang." },
-        "ldr": { "name": "Lichtsensor", "description": "Lichtsensor ist aktiv." },
-        "seconds": { "name": "Sekunden", "description": "Sekunden werden angezeigt." }
+        "ldr": { "name": "Lichtsensor", "description": "Lichtsensor regelt die Helligkeit (automatisch)." },
+        "region": { "name": "Region", "description": "Aktuelle Region (Spracheinstellung)." }
       }
     }
   }
@@ -1786,7 +1931,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.clt_wortuhr.const import (
     CONF_INITIAL_LDR,
     CONF_INITIAL_POWER,
-    CONF_INITIAL_SECONDS,
+    CONF_INITIAL_REGION,
     DOMAIN,
 )
 from custom_components.clt_wortuhr.protocol import SERVICE_UUID, Command
@@ -1883,7 +2028,7 @@ def fake_clients() -> Generator[list[FakeClient]]:
 
 @pytest.fixture
 async def setup_entry(hass: HomeAssistant, fake_clients: list[FakeClient]) -> MockConfigEntry:
-    """Set up one clock that is assumed on, LDR off, seconds off."""
+    """Set up one clock that is assumed on, with manual brightness and region DE."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=ADDRESS,
@@ -1892,7 +2037,7 @@ async def setup_entry(hass: HomeAssistant, fake_clients: list[FakeClient]) -> Mo
             "address": ADDRESS,
             CONF_INITIAL_POWER: True,
             CONF_INITIAL_LDR: False,
-            CONF_INITIAL_SECONDS: False,
+            CONF_INITIAL_REGION: "DE",
         },
     )
     entry.add_to_hass(hass)
@@ -1952,15 +2097,46 @@ async def test_initial_state_from_entry_data(
     state = setup_entry.runtime_data.state
     assert state.power is True
     assert state.ldr is False
+    assert state.region == "DE"
 
 
 async def test_sent_commands_update_state(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
     device = setup_entry.runtime_data
-    await device.async_send([Command.POWER, Command.LDR])
+    await device.async_send([Command.POWER])
     assert device.state.power is False
+
+
+async def test_set_ldr_presses_twice(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device = setup_entry.runtime_data
+    await device.async_set_ldr(True)
+    assert fake_clients[0].sent == [Command.LDR, Command.LDR]
     assert device.state.ldr is True
+    await device.async_set_ldr(True)
+    assert fake_clients[0].sent == [Command.LDR, Command.LDR]
+
+
+async def test_set_region_counts_presses(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device = setup_entry.runtime_data
+    await device.async_set_region("DE_SW")
+    assert fake_clients[0].sent == [Command.REGION, Command.REGION]
+    assert device.state.region == "DE_SW"
+
+
+async def test_set_level_switches_ldr_to_manual_first(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device = setup_entry.runtime_data
+    device.set_assumed(ldr=True)
+    await device.async_set_level(2)
+    assert fake_clients[0].sent == [Command.LDR, Command.LDR] + [Command.DARKER] * 12 + [Command.BRIGHTER]
+    assert device.state.ldr is False
+    assert device.state.level == 2
 
 
 async def test_not_ready_without_adapter(hass: HomeAssistant, fake_clients: list[FakeClient]) -> None:
@@ -1984,6 +2160,7 @@ Expected: FAIL (`coordinator` fehlt bzw. `async_setup_entry` nicht definiert)
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 import logging
@@ -2002,15 +2179,16 @@ from .const import (
     CONF_COMMAND_DELAY_MS,
     CONF_INITIAL_LDR,
     CONF_INITIAL_POWER,
-    CONF_INITIAL_SECONDS,
+    CONF_INITIAL_REGION,
     CONF_KEEP_CONNECTED,
     DEFAULT_BRIGHTNESS_STEPS,
     DEFAULT_COMMAND_DELAY_MS,
+    DEFAULT_INITIAL_REGION,
     DEFAULT_KEEP_CONNECTED,
     DOMAIN,
 )
 from .protocol import Command
-from .state import ClockState, apply, plan_level
+from .state import ClockState, apply, plan_ldr, plan_level, plan_region
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2032,10 +2210,13 @@ class CltDevice:
         self.state = ClockState(
             power=entry.data.get(CONF_INITIAL_POWER, True),
             ldr=entry.data.get(CONF_INITIAL_LDR, False),
-            seconds=entry.data.get(CONF_INITIAL_SECONDS, False),
+            region=entry.data.get(CONF_INITIAL_REGION, DEFAULT_INITIAL_REGION),
         )
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self._listeners: list[Callable[[], None]] = []
+        # LDR and REGION sequences are planned from the assumed state, so they
+        # must not overlap: a second plan would start from a stale value.
+        self._sequence_lock = asyncio.Lock()
         self.client = CltClient(
             self.name,
             self._ble_device,
@@ -2095,10 +2276,29 @@ class CltDevice:
             ) from err
 
     async def async_set_level(self, level: int) -> None:
-        """Set an absolute brightness level."""
+        """Set an absolute brightness level.
+
+        BRIGHTER and DARKER only work with manual brightness, so an automatic
+        light sensor is switched to manual first. That switch runs as its own
+        locked job without a key: a later brightness change may replace the
+        DARKER/BRIGHTER run, but must never cut the LDR double press in half.
+        """
+        await self.async_set_ldr(False)
         self._set_state(replace(self.state, level=None))
         if await self.async_send(plan_level(level=level, steps=self.steps), key="brightness"):
             self._set_state(replace(self.state, level=level))
+
+    async def async_set_ldr(self, target: bool) -> None:
+        """Switch the light sensor to automatic (True) or manual (False)."""
+        async with self._sequence_lock:
+            if await self.async_send(plan_ldr(current=self.state.ldr, target=target)):
+                self._set_state(replace(self.state, ldr=target))
+
+    async def async_set_region(self, target: str) -> None:
+        """Move the REGION setting to target, one of protocol.REGIONS."""
+        async with self._sequence_lock:
+            if await self.async_send(plan_region(current=self.state.region, target=target)):
+                self._set_state(replace(self.state, region=target))
 
     @callback
     def set_assumed(self, **changes: Any) -> None:
@@ -2330,11 +2530,34 @@ async def test_brightness_goes_through_minimum(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
     await _call(hass, SERVICE_TURN_ON, **{ATTR_BRIGHTNESS: 128})
-    assert fake_clients[0].sent == [Command.DARKER] * 12 + [Command.BRIGHTER] * 4
+    assert fake_clients[0].sent == [Command.DARKER] * 12 + [Command.BRIGHTER] * 5
     state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
     assert state.attributes[ATTR_BRIGHTNESS] == 128
-    assert state.attributes["brightness_level"] == 5
+    assert state.attributes["brightness_level"] == 6
     assert state.attributes["brightness_steps"] == 10
+
+
+async def test_lowest_brightness_keeps_letters_visible(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    # Level 1 switches the letters off, so HA brightness 1 maps to level 2.
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_BRIGHTNESS: 1})
+    assert fake_clients[0].sent == [Command.DARKER] * 12 + [Command.BRIGHTER]
+    state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
+    assert state.attributes["brightness_level"] == 2
+    assert state.attributes[ATTR_BRIGHTNESS] == 1
+
+
+async def test_brightness_switches_ldr_to_manual_first(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    setup_entry.runtime_data.set_assumed(ldr=True)
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_BRIGHTNESS: 255})
+    assert fake_clients[0].sent == [Command.LDR, Command.LDR] + [Command.DARKER] * 12 + [Command.BRIGHTER] * 9
+    assert setup_entry.runtime_data.state.ldr is False
+    state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
+    assert state.attributes["brightness_level"] == 10
+    assert state.attributes[ATTR_BRIGHTNESS] == 255
 
 
 async def test_assumed_state_flag(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
@@ -2447,6 +2670,11 @@ class CltLight(CltEntity, LightEntity):
 
 `hs_color` gibt bei Regenbogen Weiß zurück. Die Karte erkennt den Regenbogen am Attribut `effect`.
 
+Laut Hardwaretest ignoriert die ausgeschaltete Uhr Farbbefehle, und eine Farbe schaltet sie nicht ein.
+Deshalb steht `POWER` vor der Farbe. Helligkeit aus HA landet auf Stufe 2..steps. Die unterste Stufe
+schaltet die Buchstaben aus, nur die `darker`-Taste erreicht sie. `async_set_level` schaltet einen
+automatischen Lichtsensor vorher auf manuell, sonst wirken heller/dunkler nicht.
+
 **Step 4: Tests laufen lassen**
 
 Run: `.\tools\run-tests.ps1 tests/ha/test_light.py -q`
@@ -2461,7 +2689,7 @@ git commit -m "Add light entity with assumed state, colors and brightness"
 
 ---
 
-### Task 13: Select und Switches
+### Task 13: Selects und Switch
 
 **Files:**
 - Modify: `custom_components/clt_wortuhr/select.py`
@@ -2471,7 +2699,7 @@ git commit -m "Add light entity with assumed state, colors and brightness"
 **Step 1: Failing Test schreiben**
 
 ```python
-"""Tests for transition select and toggle switches."""
+"""Tests for the selects and the light sensor switch."""
 
 from homeassistant.components.select import ATTR_OPTION, DOMAIN as SELECT_DOMAIN, SERVICE_SELECT_OPTION
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
@@ -2496,23 +2724,31 @@ async def test_select_transition(
     assert hass.states.get(entity_id).state == "matrix"
 
 
-async def test_ldr_switch_only_toggles_on_change(
+async def test_select_region(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "region")
+    assert hass.states.get(entity_id).state == "de"
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "fr"}, blocking=True
+    )
+    # One press shows the current region, seven more move DE -> FR.
+    assert fake_clients[0].sent == [Command.REGION] * 8
+    assert setup_entry.runtime_data.state.region == "FR"
+    assert hass.states.get(entity_id).state == "fr"
+
+
+async def test_ldr_switch_presses_twice_only_on_change(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
     entity_id = entity_id_for(hass, SWITCH_DOMAIN, "ldr")
     await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: entity_id}, blocking=True)
     assert fake_clients[0].sent == []
     await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: entity_id}, blocking=True)
-    assert fake_clients[0].sent == [Command.LDR]
+    assert fake_clients[0].sent == [Command.LDR, Command.LDR]
     assert hass.states.get(entity_id).state == "on"
-
-
-async def test_seconds_switch(
-    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
-) -> None:
-    entity_id = entity_id_for(hass, SWITCH_DOMAIN, "seconds")
     await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: entity_id}, blocking=True)
-    assert fake_clients[0].sent == [Command.SECONDS]
+    assert fake_clients[0].sent == [Command.LDR, Command.LDR]
 ```
 
 **Step 2: Test laufen lassen**
@@ -2523,7 +2759,7 @@ Expected: FAIL (`select transition not registered`)
 **Step 3: `select.py`**
 
 ```python
-"""Select entity for the word transition animation."""
+"""Select entities for the word transition and the region (language) setting."""
 
 from __future__ import annotations
 
@@ -2533,15 +2769,21 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import CltConfigEntry
 from .entity import CltEntity
-from .protocol import TRANSITION_COMMANDS, Command
+from .protocol import REGIONS, TRANSITION_COMMANDS, Command
 
 OPTIONS: dict[str, Command] = {command.name.lower(): command for command in TRANSITION_COMMANDS}
+REGION_OPTIONS: list[str] = [region.lower() for region in REGIONS]
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: CltConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    async_add_entities([CltTransitionSelect(entry.runtime_data, "transition")])
+    async_add_entities(
+        [
+            CltTransitionSelect(entry.runtime_data, "transition"),
+            CltRegionSelect(entry.runtime_data, "region"),
+        ]
+    )
 
 
 class CltTransitionSelect(CltEntity, SelectEntity):
@@ -2556,12 +2798,29 @@ class CltTransitionSelect(CltEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         await self._device.async_send([OPTIONS[option]])
+
+
+class CltRegionSelect(CltEntity, SelectEntity):
+    """Language and spelling variant behind the REGION key (DE, DE SW, ..., ES)."""
+
+    _attr_assumed_state = True
+    _attr_options = REGION_OPTIONS
+
+    @property
+    def current_option(self) -> str:
+        return self._device.state.region.lower()
+
+    async def async_select_option(self, option: str) -> None:
+        await self._device.async_set_region(option.upper())
 ```
+
+Die Uhr hat keinen Befehl für eine bestimmte Region. `async_set_region` drückt REGION einmal zum
+Anzeigen. Danach drückt es so oft, bis die Zielregion erreicht ist (DE → ES: 11 Drücke).
 
 **Step 4: `switch.py`**
 
 ```python
-"""Switches for the light sensor (LDR) and the seconds display."""
+"""Switch for the light sensor (LDR): on = automatic, off = manual brightness."""
 
 from __future__ import annotations
 
@@ -2572,40 +2831,33 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import CltConfigEntry
-from .coordinator import CltDevice
 from .entity import CltEntity
-from .protocol import Command
-from .state import plan_toggle
-
-SWITCHES: dict[str, Command] = {"ldr": Command.LDR, "seconds": Command.SECONDS}
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: CltConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    async_add_entities(CltToggleSwitch(entry.runtime_data, key, command) for key, command in SWITCHES.items())
+    async_add_entities([CltLdrSwitch(entry.runtime_data, "ldr")])
 
 
-class CltToggleSwitch(CltEntity, SwitchEntity):
-    """A clock toggle with assumed state."""
+class CltLdrSwitch(CltEntity, SwitchEntity):
+    """Light sensor with assumed state. Switching presses LDR twice."""
 
     _attr_assumed_state = True
 
-    def __init__(self, device: CltDevice, key: str, command: Command) -> None:
-        super().__init__(device, key)
-        self._key = key
-        self._command = command
-
     @property
     def is_on(self) -> bool:
-        return getattr(self._device.state, self._key)
+        return self._device.state.ldr
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._device.async_send(plan_toggle(current=self.is_on, target=True, command=self._command))
+        await self._device.async_set_ldr(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._device.async_send(plan_toggle(current=self.is_on, target=False, command=self._command))
+        await self._device.async_set_ldr(False)
 ```
+
+Der erste LDR-Druck zeigt nur „A“ oder „M“ an, erst der zweite schaltet um. Die Sekundenanzeige ist
+kein Schalter mehr, sondern eine Taste (Task 14).
 
 **Step 5: Tests laufen lassen**
 
@@ -2616,7 +2868,7 @@ Expected: alle PASS
 
 ```bash
 git add custom_components/clt_wortuhr/select.py custom_components/clt_wortuhr/switch.py tests/ha/test_select_switch.py
-git commit -m "Add transition select and LDR/seconds switches"
+git commit -m "Add transition and region selects and light sensor switch"
 ```
 
 ---
@@ -2650,6 +2902,16 @@ async def test_hour_plus(
     entity_id = entity_id_for(hass, BUTTON_DOMAIN, "hour_plus")
     await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
     assert fake_clients[0].sent == [Command.HOUR_PLUS]
+
+
+async def test_seconds_button_changes_no_state(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    before = setup_entry.runtime_data.state
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, "seconds")
+    await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[0].sent == [Command.SECONDS]
+    assert setup_entry.runtime_data.state == before
 
 
 async def test_brighter_updates_known_level(
@@ -2724,8 +2986,8 @@ def _raw(command: Command) -> CltButtonDescription:
 
 BUTTONS: tuple[CltButtonDescription, ...] = (
     _main("time", Command.TIME, "mdi:clock-outline"),
-    _main("region", Command.REGION, "mdi:earth"),
     _main("mode", Command.MODE, "mdi:swap-horizontal"),
+    _main("seconds", Command.SECONDS, "mdi:timer-outline"),
     _main("hour_plus", Command.HOUR_PLUS, "mdi:clock-plus-outline"),
     _main("hour_minus", Command.HOUR_MINUS, "mdi:clock-minus-outline"),
     _main("minute_plus", Command.MINUTE_PLUS, "mdi:plus"),
@@ -2749,7 +3011,7 @@ BUTTONS: tuple[CltButtonDescription, ...] = (
             Command.MATRIX,
             Command.SLIDE,
             Command.LDR,
-            Command.SECONDS,
+            Command.REGION,
         )
     ),
 )
@@ -2774,8 +3036,13 @@ class CltButton(CltEntity, ButtonEntity):
         await self._device.async_send([self.entity_description.command])
 ```
 
-Die Übersetzungsschlüssel `raw_power`, `raw_ldr`, `raw_seconds` aus Task 9 passen zu `_raw()`
-(`Command.POWER` → `raw_power`, `Command.LDR` → `raw_ldr`, `Command.SECONDS` → `raw_seconds`).
+Die Übersetzungsschlüssel `raw_power`, `raw_ldr`, `raw_region` aus Task 9 passen zu `_raw()`:
+`Command.POWER` → `raw_power`, `Command.LDR` → `raw_ldr`, `Command.REGION` → `raw_region`.
+Nur POWER, Farben, Übergänge und heller/dunkler ändern als Roh-Taste den angenommenen Zustand.
+Ein einzelner LDR- oder REGION-Druck zeigt nur die Einstellung an.
+
+Die Taste `mode` öffnet ein Einstellungsmenü der Uhr, das nicht von selbst schließt. Die Taste `time`
+schließt es wieder. Die Taste `seconds` zeigt kurz die laufenden Sekunden, danach wieder die Uhrzeit.
 
 **Step 4: Tests laufen lassen**
 
@@ -2824,11 +3091,20 @@ async def test_set_assumed_state_sends_nothing(
     await hass.services.async_call(
         DOMAIN,
         SERVICE_SET_ASSUMED_STATE,
-        {"device_id": device.id, "power": False, "color": "pink", "brightness_level": 3, "transition": "fade"},
+        {
+            "device_id": device.id,
+            "power": False,
+            "color": "pink",
+            "brightness_level": 3,
+            "transition": "fade",
+            "ldr": True,
+            "region": "ch_x",
+        },
         blocking=True,
     )
     state = setup_entry.runtime_data.state
     assert (state.power, state.color, state.level, state.transition) == (False, Command.PINK, 3, Command.FADE)
+    assert (state.ldr, state.region) == (True, "CH_X")
     assert fake_clients[0].sent == []
 
 
@@ -2861,10 +3137,11 @@ from homeassistant.helpers import config_validation as cv, device_registry as dr
 
 from .const import DOMAIN, SERVICE_SET_ASSUMED_STATE
 from .coordinator import CltDevice
-from .protocol import COLOR_HS, TRANSITION_COMMANDS, Command
+from .protocol import COLOR_HS, REGIONS, TRANSITION_COMMANDS, Command
 
 COLOR_NAMES = [c.name.lower() for c in (*COLOR_HS, Command.RAINBOW)]
 TRANSITION_NAMES = [c.name.lower() for c in TRANSITION_COMMANDS]
+REGION_NAMES = [region.lower() for region in REGIONS]
 
 SCHEMA = vol.Schema(
     {
@@ -2874,7 +3151,7 @@ SCHEMA = vol.Schema(
         vol.Optional("brightness_level"): vol.All(vol.Coerce(int), vol.Range(min=1, max=64)),
         vol.Optional("transition"): vol.In(TRANSITION_NAMES),
         vol.Optional("ldr"): cv.boolean,
-        vol.Optional("seconds"): cv.boolean,
+        vol.Optional("region"): vol.In(REGION_NAMES),
     }
 )
 
@@ -2900,9 +3177,11 @@ def async_register_services(hass: HomeAssistant) -> None:
     def set_assumed_state(call: ServiceCall) -> None:
         device = _device_for(hass, call.data["device_id"])
         changes: dict[str, Any] = {}
-        for key in ("power", "ldr", "seconds"):
+        for key in ("power", "ldr"):
             if key in call.data:
                 changes[key] = call.data[key]
+        if "region" in call.data:
+            changes["region"] = call.data["region"].upper()
         if "color" in call.data:
             changes["color"] = Command[call.data["color"].upper()]
         if "transition" in call.data:
@@ -2945,12 +3224,15 @@ set_assumed_state:
     ldr:
       selector:
         boolean:
-    seconds:
+    region:
       selector:
-        boolean:
+        select:
+          translation_key: region
+          options: [de, de_sw, de_ba, de_sa, ch, ch_x, en, fr, it, nl, es]
 ```
 
-Für `translation_key: color` in beiden Übersetzungsdateien unter der obersten Ebene ergänzen:
+Für `translation_key: color` und `translation_key: region` in beiden Übersetzungsdateien unter der
+obersten Ebene ergänzen:
 
 ```json
 "selector": {
@@ -2959,11 +3241,18 @@ Für `translation_key: color` in beiden Übersetzungsdateien unter der obersten 
       "red": "Red", "green": "Green", "dark_blue": "Dark blue", "pink": "Pink",
       "white": "White", "light_blue": "Light blue", "yellow": "Yellow", "rainbow": "Rainbow"
     }
+  },
+  "region": {
+    "options": {
+      "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
+      "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
+    }
   }
 }
 ```
 
-(Deutsch: Rot, Grün, Dunkelblau, Pink, Weiß, Hellblau, Gelb, Regenbogen.)
+(Deutsch: Rot, Grün, Dunkelblau, Pink, Weiß, Hellblau, Gelb, Regenbogen. Die Regionen heißen in beiden
+Sprachen wie auf der Uhr, ihre genaue Bedeutung ist nicht bestätigt.)
 
 **Step 5: In `__init__.py` registrieren**
 
@@ -3008,7 +3297,7 @@ import pytest
 
 from homeassistant.config_entries import SOURCE_BLUETOOTH, SOURCE_USER
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.clt_wortuhr.const import (
@@ -3016,7 +3305,7 @@ from custom_components.clt_wortuhr.const import (
     CONF_COMMAND_DELAY_MS,
     CONF_INITIAL_LDR,
     CONF_INITIAL_POWER,
-    CONF_INITIAL_SECONDS,
+    CONF_INITIAL_REGION,
     CONF_KEEP_CONNECTED,
     DOMAIN,
 )
@@ -3036,7 +3325,7 @@ async def _finish(hass: HomeAssistant, flow_id: str) -> dict:
     result = await hass.config_entries.flow.async_configure(flow_id, {"next_step_id": "initial_state"})
     assert result["type"] is FlowResultType.FORM
     return await hass.config_entries.flow.async_configure(
-        flow_id, {CONF_INITIAL_POWER: False, CONF_INITIAL_LDR: True, CONF_INITIAL_SECONDS: False}
+        flow_id, {CONF_INITIAL_POWER: False, CONF_INITIAL_LDR: True, CONF_INITIAL_REGION: "ch_x"}
     )
 
 
@@ -3061,7 +3350,7 @@ async def test_bluetooth_discovery(hass: HomeAssistant) -> None:
         "address": ADDRESS,
         CONF_INITIAL_POWER: False,
         CONF_INITIAL_LDR: True,
-        CONF_INITIAL_SECONDS: False,
+        CONF_INITIAL_REGION: "CH_X",
     }
     assert result["result"].unique_id == ADDRESS
 
@@ -3128,6 +3417,21 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options == {CONF_BRIGHTNESS_STEPS: 16, CONF_COMMAND_DELAY_MS: 200, CONF_KEEP_CONNECTED: False}
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {CONF_BRIGHTNESS_STEPS: 2, CONF_COMMAND_DELAY_MS: 150, CONF_KEEP_CONNECTED: True},
+        {CONF_BRIGHTNESS_STEPS: 10, CONF_COMMAND_DELAY_MS: 1500, CONF_KEEP_CONNECTED: True},
+    ],
+)
+async def test_options_flow_rejects_out_of_range(hass: HomeAssistant, options: dict) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with pytest.raises(InvalidData):
+        await hass.config_entries.options.async_configure(result["flow_id"], options)
 ```
 
 **Step 2: Test laufen lassen**
@@ -3163,16 +3467,21 @@ from .const import (
     CONF_COMMAND_DELAY_MS,
     CONF_INITIAL_LDR,
     CONF_INITIAL_POWER,
-    CONF_INITIAL_SECONDS,
+    CONF_INITIAL_REGION,
     CONF_KEEP_CONNECTED,
     DEFAULT_BRIGHTNESS_STEPS,
     DEFAULT_COMMAND_DELAY_MS,
+    DEFAULT_INITIAL_REGION,
     DEFAULT_KEEP_CONNECTED,
     DOMAIN,
     IDENTIFY_DELAY,
     IDENTIFY_TOGGLES,
+    MAX_BRIGHTNESS_STEPS,
+    MAX_COMMAND_DELAY_MS,
+    MIN_BRIGHTNESS_STEPS,
+    MIN_COMMAND_DELAY_MS,
 )
-from .protocol import Command, is_clock_name
+from .protocol import REGIONS, Command, is_clock_name
 
 
 async def async_identify(hass: HomeAssistant, address: str, name: str) -> None:
@@ -3266,17 +3575,27 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_initial_state(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         assert self._discovery is not None
         if user_input is not None:
-            return self.async_create_entry(
-                title=_display_name(self._discovery),
-                data={CONF_ADDRESS: self._discovery.address, **user_input},
-            )
+            data = {
+                CONF_ADDRESS: self._discovery.address,
+                **user_input,
+                CONF_INITIAL_REGION: user_input[CONF_INITIAL_REGION].upper(),
+            }
+            return self.async_create_entry(title=_display_name(self._discovery), data=data)
         return self.async_show_form(
             step_id="initial_state",
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_INITIAL_POWER, default=True): bool,
                     vol.Required(CONF_INITIAL_LDR, default=False): bool,
-                    vol.Required(CONF_INITIAL_SECONDS, default=False): bool,
+                    vol.Required(
+                        CONF_INITIAL_REGION, default=DEFAULT_INITIAL_REGION.lower()
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[region.lower() for region in REGIONS],
+                            translation_key="region",
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
                 }
             ),
         )
@@ -3294,13 +3613,22 @@ class CltOptionsFlow(OptionsFlow):
                 vol.Required(
                     CONF_BRIGHTNESS_STEPS, default=options.get(CONF_BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_STEPS)
                 ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(min=2, max=64, step=1, mode=selector.NumberSelectorMode.BOX)
+                    selector.NumberSelectorConfig(
+                        min=MIN_BRIGHTNESS_STEPS,
+                        max=MAX_BRIGHTNESS_STEPS,
+                        step=1,
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
                 ),
                 vol.Required(
                     CONF_COMMAND_DELAY_MS, default=options.get(CONF_COMMAND_DELAY_MS, DEFAULT_COMMAND_DELAY_MS)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(
-                        min=20, max=1000, step=10, unit_of_measurement="ms", mode=selector.NumberSelectorMode.BOX
+                        min=MIN_COMMAND_DELAY_MS,
+                        max=MAX_COMMAND_DELAY_MS,
+                        step=10,
+                        unit_of_measurement="ms",
+                        mode=selector.NumberSelectorMode.BOX,
                     )
                 ),
                 vol.Required(
@@ -3313,6 +3641,13 @@ class CltOptionsFlow(OptionsFlow):
 
 Hinweis: `NumberSelector` liefert `float`. In `coordinator.py` deshalb `int(...)` um
 `entry.options.get(CONF_BRIGHTNESS_STEPS, ...)` legen. Der Options-Test übergibt `int`, der Vergleich bleibt gültig.
+
+Die Befehlspause ist auf 1000 ms begrenzt: LDR- und REGION-Folgen brauchen mehrere Drücke, jeder
+innerhalb von ~1,5 s nach dem vorigen. Mindestens 3 Helligkeitsstufen, weil Stufe 1 die Buchstaben
+ausschaltet und HA-Helligkeit auf 2..steps abgebildet wird.
+
+Die Region steht in der Auswahl kleingeschrieben (`ch_x`, passend zu `selector.region` aus Task 15) und
+wird großgeschrieben gespeichert (`CH_X`), so wie `ClockState.region` sie erwartet.
 
 **Step 4: Tests laufen lassen**
 
@@ -3360,6 +3695,7 @@ async def test_diagnostics_redacts_address(
     result = await async_get_config_entry_diagnostics(hass, setup_entry)
     assert ADDRESS not in str(result)
     assert result["state"]["power"] is True
+    assert result["state"]["region"] == "DE"
     assert result["history"] == [{"time": 1.0, "command": "POWER"}]
     assert result["connected"] is True
 ```
@@ -3546,11 +3882,20 @@ export const COLORS: ClockColor[] = [
 
 export const TRANSITIONS = ["normal", "fade", "matrix", "slide"] as const;
 
+/** Options of the region select, in the order the clock cycles through them. */
+export const REGIONS = ["de", "de_sw", "de_ba", "de_sa", "ch", "ch_x", "en", "fr", "it", "nl", "es"] as const;
+
+/** Label as the clock shows it: "de_sw" -> "DE SW". */
+export function regionLabel(option: string): string {
+  return option.toUpperCase().replace("_", " ");
+}
+
 export interface ClockEntities {
   light?: string;
   transition?: string;
+  region?: string;
   ldr?: string;
-  seconds?: string;
+  /** Button entities by translation key, e.g. seconds, time, hour_plus. */
   buttons: Record<string, string>;
 }
 
@@ -3563,9 +3908,9 @@ export function findEntities(hass: HomeAssistant, deviceId: string | undefined):
     const domain = entry.entity_id.split(".")[0];
     const key = entry.translation_key ?? "";
     if (domain === "light") result.light = entry.entity_id;
-    else if (domain === "select") result.transition = entry.entity_id;
+    else if (domain === "select" && key === "transition") result.transition = entry.entity_id;
+    else if (domain === "select" && key === "region") result.region = entry.entity_id;
     else if (domain === "switch" && key === "ldr") result.ldr = entry.entity_id;
-    else if (domain === "switch" && key === "seconds") result.seconds = entry.entity_id;
     else if (domain === "button" && key) result.buttons[key] = entry.entity_id;
   }
   return result;
@@ -3597,13 +3942,15 @@ const TEXT: Record<string, Record<string, string>> = {
     sync_hint: "Korrigiert nur, was Home Assistant annimmt. Es wird nichts gesendet.",
     save: "Übernehmen",
     on: "An",
-    ldr: "Lichtsensor",
+    ldr: "Lichtsensor (automatisch)",
     seconds: "Sekunden",
+    seconds_hint: "Zeigt kurz die Sekunden",
     color: "Farbe",
     transition: "Übergang",
     level: "Helligkeitsstufe",
     region: "Region",
     mode: "Mode",
+    mode_hint: "Öffnet das Einstellungsmenü der Uhr, Zeit schließt es",
     time: "Zeit",
     hour: "Std",
     minute: "Min",
@@ -3618,13 +3965,15 @@ const TEXT: Record<string, Record<string, string>> = {
     sync_hint: "Only corrects what Home Assistant assumes. Nothing is sent.",
     save: "Apply",
     on: "On",
-    ldr: "Light sensor",
+    ldr: "Light sensor (automatic)",
     seconds: "Seconds",
+    seconds_hint: "Shows the seconds briefly",
     color: "Color",
     transition: "Transition",
     level: "Brightness level",
     region: "Region",
     mode: "Mode",
+    mode_hint: "Opens the clock's settings menu, Time closes it",
     time: "Time",
     hour: "Hr",
     minute: "Min",
@@ -3657,12 +4006,14 @@ import { LitElement, css, html, nothing } from "lit";
 import type { CardConfig, HomeAssistant } from "./types";
 import {
   COLORS,
+  REGIONS,
   TRANSITIONS,
   colorOf,
   deviceName,
   findEntities,
   firstClockDevice,
   isAvailable,
+  regionLabel,
   t,
 } from "./model";
 
@@ -3718,7 +4069,7 @@ export class CltWortuhrRemoteCard extends LitElement {
     const active = colorOf(light);
     const transition = ents.transition ? this.hass.states[ents.transition]?.state : undefined;
     const ldrOn = ents.ldr ? this.hass.states[ents.ldr]?.state === "on" : false;
-    const secondsOn = ents.seconds ? this.hass.states[ents.seconds]?.state === "on" : false;
+    const region = ents.region ? this.hass.states[ents.region]?.state : undefined;
     const level: number | null = light?.attributes.brightness_level ?? null;
     const steps: number = light?.attributes.brightness_steps ?? 10;
     const name = this._config.name || deviceName(this.hass, this._config.device_id);
@@ -3733,7 +4084,7 @@ export class CltWortuhrRemoteCard extends LitElement {
             <ha-icon icon="mdi:dots-vertical"></ha-icon>
           </button>
         </div>
-        ${this._syncOpen ? this._renderSync(on, active?.key, level, transition, ldrOn, secondsOn, steps) : nothing}
+        ${this._syncOpen ? this._renderSync(on, active?.key, level, transition, ldrOn, region, steps) : nothing}
         <div class="body ${available ? "" : "disabled"}">
           <div class="row four">
             ${this._config.show_time
@@ -3741,11 +4092,20 @@ export class CltWortuhrRemoteCard extends LitElement {
                   <ha-icon icon="mdi:clock-outline"></ha-icon>
                 </button>`
               : html`<span></span>`}
-            <button class="key text" @click=${() => this._press("region")}>${t(this.hass, "region")}</button>
-            <button
-              class="key text ${secondsOn ? "active" : ""}"
-              @click=${() => ents.seconds && this._call("switch", "toggle", { entity_id: ents.seconds })}
+            <select
+              class="key text region"
+              title=${t(this.hass, "region")}
+              aria-label=${t(this.hass, "region")}
+              @change=${(ev: Event) =>
+                ents.region &&
+                this._call("select", "select_option", {
+                  entity_id: ents.region,
+                  option: (ev.target as HTMLSelectElement).value,
+                })}
             >
+              ${REGIONS.map((o) => html`<option value=${o} ?selected=${o === region}>${regionLabel(o)}</option>`)}
+            </select>
+            <button class="key text" title=${t(this.hass, "seconds_hint")} @click=${() => this._press("seconds")}>
               ${t(this.hass, "seconds")}
             </button>
             <button
@@ -3805,7 +4165,9 @@ export class CltWortuhrRemoteCard extends LitElement {
               >
                 LDR
               </button>
-              <button class="key text" @click=${() => this._press("mode")}>${t(this.hass, "mode")}</button>
+              <button class="key text" title=${t(this.hass, "mode_hint")} @click=${() => this._press("mode")}>
+                ${t(this.hass, "mode")}
+              </button>
             </div>
           </div>
 
@@ -3823,7 +4185,7 @@ export class CltWortuhrRemoteCard extends LitElement {
     level: number | null,
     transition: string | undefined,
     ldr: boolean,
-    seconds: boolean,
+    region: string | undefined,
     steps: number,
   ) {
     const submit = (ev: Event) => {
@@ -3834,7 +4196,7 @@ export class CltWortuhrRemoteCard extends LitElement {
         device_id: this._config!.device_id,
         power: data.get("power") === "on",
         ldr: data.get("ldr") === "on",
-        seconds: data.get("seconds") === "on",
+        region: data.get("region"),
         color: data.get("color"),
         transition: data.get("transition"),
       };
@@ -3848,7 +4210,12 @@ export class CltWortuhrRemoteCard extends LitElement {
         <p class="muted">${t(this.hass, "sync_hint")}</p>
         <label><input type="checkbox" name="power" ?checked=${on} /> ${t(this.hass, "on")}</label>
         <label><input type="checkbox" name="ldr" ?checked=${ldr} /> ${t(this.hass, "ldr")}</label>
-        <label><input type="checkbox" name="seconds" ?checked=${seconds} /> ${t(this.hass, "seconds")}</label>
+        <label
+          >${t(this.hass, "region")}
+          <select name="region">
+            ${REGIONS.map((o) => html`<option value=${o} ?selected=${o === region}>${regionLabel(o)}</option>`)}
+          </select>
+        </label>
         <label
           >${t(this.hass, "color")}
           <select name="color">
@@ -3965,6 +4332,16 @@ export class CltWortuhrRemoteCard extends LitElement {
     .key.text {
       font-weight: 500;
       font-size: 0.9em;
+    }
+    select.key {
+      appearance: none;
+      font: inherit;
+      color: inherit;
+      border: none;
+      text-align: center;
+      text-align-last: center;
+      padding: 0 8px;
+      cursor: pointer;
     }
     .key.active {
       background: var(--primary-color);
@@ -4532,7 +4909,8 @@ git commit -m "Serve card bundle from the integration"
 2. Voraussetzungen: Bluetooth-Adapter am HA-Host, HA ≥ 2025.2.
 3. Installation über HACS als benutzerdefiniertes Repository (Kategorie Integration).
 4. Einrichtung: automatische Erkennung, Identifizieren, Anfangszustand.
-5. Entitäten (Tabelle aus dem Design).
+5. Entitäten (Tabelle aus dem Design). Hinweise: Helligkeit wirkt nur mit manuellem Lichtsensor, die
+   Integration schaltet ihn dafür selbst um. Farben wirken nur bei eingeschalteter Uhr.
 6. **Angenommener Zustand**: was das bedeutet, wann er falsch wird (IR-Fernbedienung, Stromausfall),
    wie man ihn korrigiert (Karte → ⋯ oder Service `clt_wortuhr.set_assumed_state`).
 7. Optionen (Helligkeitsstufen, Pause, Verbindung halten).
@@ -4661,8 +5039,19 @@ HA neu starten.
 - [ ] Die Uhr wird automatisch erkannt („Neues Gerät gefunden: BT22191“)
 - [ ] Identifizieren lässt die richtige Uhr blinken
 - [ ] Entitäten erscheinen, Rohtasten sind deaktiviert
-- [ ] Ein/Aus, alle 7 Farben, Regenbogen, 4 Übergänge, LDR, Sekunden funktionieren
-- [ ] Helligkeit 10 %, 50 %, 100 % landen auf der erwarteten Stufe
+- [ ] Ein/Aus funktioniert
+- [ ] Alle 7 Farben und Regenbogen funktionieren. Bei ausgeschalteter Uhr schaltet eine Farbe die Uhr
+      erst ein und setzt dann die Farbe
+- [ ] Alle 4 Übergänge (Normal, Fade, Matrix, Slide) funktionieren
+- [ ] Schalter „Lichtsensor“: ein → Uhr zeigt kurz „A“, aus → „M“; Zustand stimmt danach mit der Uhr
+      überein (Gegenprobe: einmal LDR auf der IR-Fernbedienung zeigt die Einstellung an)
+- [ ] Auswahl „Region“: DE → FR, FR → DE (Umlauf über ES) und DE → ES landen auf der gewählten Region
+- [ ] Taste „Sekunden anzeigen“: Uhr zeigt kurz die Sekunden, dann wieder die Uhrzeit
+- [ ] Mode öffnet das Einstellungsmenü, Zeit schließt es
+- [ ] Helligkeit bei LDR = M: 10 %, 50 %, 100 % landen auf Stufe 3, 6, 10; 1 % auf Stufe 2
+      (Buchstaben noch sichtbar)
+- [ ] Helligkeit bei LDR = A: Helligkeit 50 % schaltet erst auf M und landet dann auf Stufe 6,
+      der Lichtsensor-Schalter steht danach auf aus
 - [ ] Uhr vom Strom trennen → Entitäten werden innerhalb ~1 min `unavailable`; wieder einstecken → verfügbar
 - [ ] HA-Neustart: Zustand bleibt erhalten
 - [ ] Beide Karten im Kartenauswahl-Dialog sichtbar, visueller Editor funktioniert

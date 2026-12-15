@@ -1,6 +1,6 @@
 # CLT Wortuhr – Home Assistant Integration (Design)
 
-Stand: 2026-12-14
+Stand: 2026-12-15 (nach dem Hardwaretest)
 
 ## Ziel
 
@@ -58,9 +58,35 @@ die App im IR-Modus über den Infrarotsender des Telefons (NEC, 32 Bit).
 - Keine weiteren Befehle, keine Einstellungen.
 - Die IR-Klassen für Sony, RC5, RC6, JVC usw. sind ungenutzter Bibliothekscode.
 
-Folge: Die Kommunikation geht nur in eine Richtung. Ein/Aus, LDR, Seconds und
-Mode sind Umschalter, Helligkeit und Uhrzeit ändern sich nur schrittweise. Home
-Assistant kann den Zustand nur annehmen.
+Folge: Die Kommunikation geht nur in eine Richtung. Ein/Aus ist ein Umschalter,
+Helligkeit und Uhrzeit ändern sich nur schrittweise. Home Assistant kann den
+Zustand nur annehmen.
+
+## Ergebnisse Hardwaretest
+
+Getestet am 2026-12-15 an `BT22191` (Windows 11, bleak 3.1.0). Protokoll:
+`docs/hardware-test.md`.
+
+- **Rückmeldungen:** Die Uhr sendet nie Notifications, auch nicht bei IR-Tasten.
+  Die IR-Fernbedienung funktioniert bei bestehender BLE-Verbindung weiter.
+- **Dauerverbindung:** 900 s ohne Abbruch durch das Modul.
+- **Helligkeit:** 10 Positionen. Die unterste schaltet die Buchstaben aus. An
+  beiden Enden bleibt die Stufe stehen. Heller/Dunkler wirken nur bei manueller
+  Helligkeit (LDR = „M“). Bei LDR = „A“ ändern sie nichts.
+- **Farbe bei ausgeschalteter Uhr:** wird ignoriert und nicht gespeichert. Eine
+  Farbe schaltet die Uhr nicht ein.
+- **Befehlspause:** Ab etwa 60 ms gehen keine Befehle verloren. Der Standard
+  150 ms bleibt als Reserve für den BLE-Stack von HA.
+- **REGION und LDR:** Der erste Druck zeigt nur die aktuelle Einstellung. Jeder
+  weitere Druck innerhalb von ~1,5 s schaltet weiter. LDR wechselt zwischen
+  „A“ und „M“. REGION läuft im Kreis durch 11 Einträge: DE, DE SW, DE BA, DE SA,
+  CH, CH X, EN, FR, IT, NL, ES, dann wieder DE. Was die Einträge genau
+  bedeuten, ist nicht bestätigt.
+- **SECONDS:** zeigt einige Sekunden lang die laufenden Sekunden, dann wieder
+  die Uhrzeit. Kein dauerhafter Zustand.
+- **MODE:** öffnet ein Einstellungsmenü, das nicht von selbst schließt. TIME
+  kehrt zur Uhrzeit zurück und schließt das Menü.
+- **Stromausfall:** Ein/Aus, Farbe, Helligkeit, LDR und Region bleiben erhalten.
 
 ## Entscheidungen
 
@@ -72,6 +98,10 @@ Assistant kann den Zustand nur annehmen.
 | Helligkeit | Stufenzahl konfigurierbar, absolutes Setzen über Minimum |
 | Karten | Fernbedienungskarte und kompakte Kachel |
 | Erkennung | `local_name` `BT0*` … `BT9*` plus Service `FFE0` |
+| Notifications | nicht ausgewertet, das Modul sendet nichts |
+| Sekunden | Taste statt Schalter |
+| LDR | Schalter, sendet 2 × LDR |
+| Region | Auswahlliste, sendet 1 + n × REGION |
 | Repository-Aufbau | Ein Repo, Integration registriert die Karten selbst |
 
 Verworfen: zwei Repositories (Integration + Dashboard-Plugin), weil zwei
@@ -107,7 +137,8 @@ custom_components/clt_wortuhr/
 - Sende-Queue (`asyncio.Queue`), Befehle seriell, konfigurierbare Pause
   zwischen zwei Befehlen (Standard 150 ms).
 - Schreiben mit `write_gatt_char(FFE1, data, response=False)`.
-- Notifications werden abonniert und auf DEBUG geloggt.
+- Notifications werden abonniert und auf DEBUG geloggt. Laut Hardwaretest
+  kommt dort nichts an.
 
 Entitäten sind `available`, solange die Verbindung steht. Ein fehlgeschlagener
 Befehl führt zu einem Reconnect und einem zweiten Versuch, danach zu einem
@@ -123,22 +154,35 @@ Normal/Fade/Matrix/Slide sind Übergangsanimationen und bekommen ein eigenes
 | Wortuhr | `light` (HS + Helligkeit) | Ein/Aus, 7 Farben, Heller/Dunkler | angenommen |
 | Effekt „Regenbogen“ | `light`-Effekt | RGB | angenommen |
 | Übergang | `select` (Normal/Fade/Matrix/Slide) | je ein Code | angenommen |
-| Lichtsensor (LDR) | `switch` | LDR | angenommen (Umschalter) |
-| Sekunden | `switch` | Seconds | angenommen (Umschalter) |
-| Zeit, Region, Mode, Std ±, Min ±, Heller, Dunkler | `button` | je ein Code | – |
-| Rohe Tasten (alle 24) | `button`, standardmäßig deaktiviert | je ein Code | – |
+| Region | `select` (11 Einträge) | 1 + n × REGION | angenommen |
+| Lichtsensor (LDR) | `switch` (an = automatisch) | 2 × LDR | angenommen |
+| Zeit, Mode, Sekunden anzeigen, Std ±, Min ±, Heller, Dunkler | `button` | je ein Code | – |
+| Rohe Tasten (Ein/Aus, Farben, Übergänge, LDR, Region) | `button`, standardmäßig deaktiviert | je ein Code | – |
 
 - **Farbe:** Angeforderte HS-Werte werden auf die nächste der 7 Uhrfarben
   gerundet. Weiß ist Sättigung 0. Der Zustand zeigt die gesetzte Farbe.
-- **Umschalter:** `turn_on` sendet nur, wenn der angenommene Zustand „aus“ ist,
+- **Ausgeschaltete Uhr:** ignoriert alle Tasten außer Ein/Aus. Der angenommene
+  Zustand ändert sich dann auch nicht.
+- **Ein/Aus:** `turn_on` sendet nur, wenn der angenommene Zustand „aus“ ist,
   `turn_off` umgekehrt. `turn_on` mit Farbe aus „aus“ sendet erst Ein/Aus, dann
   die Farbe.
 - **Helligkeit:** Absolut setzen mit (Stufen + 2) × Dunkler, danach k × Heller.
+  HA-Helligkeit 1–255 landet auf Stufe 2 bis Stufen. Stufe 1 schaltet die
+  Buchstaben aus und ist nur über die Taste Dunkler erreichbar. Steht der LDR
+  auf automatisch, schaltet die Integration ihn vorher auf manuell (2 × LDR).
   Die Tasten Heller/Dunkler ändern den angenommenen Wert um eine Stufe,
-  begrenzt auf den gültigen Bereich.
+  begrenzt auf den gültigen Bereich, und nur bei manuellem LDR.
+- **LDR:** Der Schalter sendet bei einer Änderung 2 × LDR (der erste Druck
+  zeigt nur an). Ein einzelner Druck auf die Rohtaste ändert den angenommenen
+  Zustand nicht.
+- **Region:** Die Auswahl sendet einmal REGION zum Anzeigen und dann so oft,
+  bis die Zielregion erreicht ist, im Kreis gezählt (DE → ES: 11 Drücke,
+  ES → DE: 2). Bei 1000 ms Pause liegt jeder Druck noch im Fenster von ~1,5 s.
+- **Sekunden und Mode:** reine Tasten ohne Zustand. Mode öffnet das
+  Einstellungsmenü der Uhr, Zeit schließt es.
 - **Persistenz:** `RestoreEntity`, `assumed_state = True`.
 - **Korrektur:** Entity-Service `clt_wortuhr.set_assumed_state` (power, color,
-  brightness, transition, ldr, seconds) überschreibt den gemerkten Zustand, ohne
+  brightness, transition, ldr, region) überschreibt den gemerkten Zustand, ohne
   zu senden.
 
 ## 3. Einrichtung und Optionen
@@ -153,14 +197,14 @@ Normal/Fade/Matrix/Slide sind Übergangsanimationen und bekommen ein eigenes
   Ohne Treffer ein Hinweis und „Erneut suchen“. Keine freie MAC-Eingabe.
 - `unique_id` ist die MAC-Adresse.
 - **Anfangszustand:** Letzter Schritt fragt ab, ob die Uhr an ist, ob der LDR
-  aktiv ist und ob Sekunden angezeigt werden.
+  auf automatisch steht und welche Region eingestellt ist (Standard DE).
 
 Optionen:
 
 | Option | Standard | Zweck |
 |---|---|---|
-| Helligkeitsstufen | 10 | Umrechnung 0–255 auf Stufen |
-| Pause zwischen Befehlen | 150 ms | Pufferüberlauf vermeiden |
+| Helligkeitsstufen | 10 (mindestens 3) | Umrechnung 1–255 auf Stufe 2 bis Stufen |
+| Pause zwischen Befehlen | 150 ms (höchstens 1000 ms) | Pufferüberlauf vermeiden, LDR- und Region-Folgen im Fenster von ~1,5 s halten |
 | Verbindung halten | an | aus: bei Bedarf verbinden, nach 30 s trennen |
 
 Eine geänderte Option lädt den Eintrag neu.
@@ -184,12 +228,16 @@ Technik:
 
 `clt-wortuhr-remote-card`:
 
-- Aufbau wie die App: Zeit/Region/Sekunden/Ein-Aus, 8 Farbkreise (7 Farben +
-  Regenbogen), 4 Übergänge, Std ±/Min ±, Heller/Dunkler, LDR, Mode.
+- Aufbau wie die App: Zeit, Region als kompakte Auswahlliste, Sekunden,
+  Ein/Aus, 8 Farbkreise (7 Farben + Regenbogen), 4 Übergänge, Std ±/Min ±,
+  Heller/Dunkler, LDR, Mode.
+- Sekunden drückt die Taste `seconds` (`button.press`), LDR schaltet den
+  Schalter `ldr`, die Regionsliste nutzt das `select` `region`.
 - Zustandsanzeige: aktive Farbe mit Ring, aktiver Übergang hervorgehoben,
-  Ein/Aus, LDR und Sekunden mit Zustandsfarbe, Helligkeitsbalken (Stufe x/n).
+  Ein/Aus und LDR mit Zustandsfarbe, aktuelle Region in der Liste,
+  Helligkeitsbalken (Stufe x/n).
 - Kopfzeile mit Name, Verbindungsstatus und RSSI, Menü „Zustand abgleichen“
-  (Dialog für `set_assumed_state`).
+  (Dialog für `set_assumed_state`: An, LDR, Region, Farbe, Übergang, Stufe).
 - Nicht erreichbar: Karte ausgegraut, keine Eingabe.
 - Responsiv, Abschnitte im Editor ausblendbar.
 
@@ -216,21 +264,16 @@ sind fest. Umsetzung nach dem ui-taste-skill.
 
 Tests mit `pytest` und `pytest-homeassistant-custom-component`, ausgeführt mit `uv`:
 
-- `protocol.py`: Codetabelle, Kodierung, HS auf Farbe, Helligkeit auf Befehlsfolge.
-- Zustandslogik: Umschalter, Restore, `set_assumed_state`.
+- `protocol.py`: Codetabelle, Kodierung, HS auf Farbe, Helligkeit auf Stufe, Regionen.
+- Zustandslogik: Ein/Aus, Sperre bei ausgeschalteter Uhr, LDR-Doppeldruck,
+  Regionsfolge, Restore, `set_assumed_state`.
 - Config Flow: Discovery, manuell, keine Geräte, Duplikat, Optionen.
 - `CltClient` mit gemocktem `BleakClient`: Reihenfolge, Pausen, Retry, Reconnect.
 - Frontend: Lint und Typecheck.
 
-`docs/hardware-test.md` sammelt die offenen Fragen für den ersten Test an
-der Uhr:
-
-- Anzahl der Helligkeitsstufen
-- Verhalten an Minimum und Maximum
-- Schaltet ein Farbbefehl eine ausgeschaltete Uhr ein?
-- Kleinste sichere Pause zwischen Befehlen
-- Sendet die Uhr Notifications?
-- Bedeutung von Region und Mode
+`docs/hardware-test.md` enthält die Fragen und Ergebnisse des ersten Tests an
+der Uhr (Zusammenfassung unter „Ergebnisse Hardwaretest“). Offen bleibt die
+genaue Bedeutung der Regionen und der Punkte im Mode-Menü.
 
 Repository:
 
