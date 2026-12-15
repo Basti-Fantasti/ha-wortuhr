@@ -3587,6 +3587,34 @@ async def test_unavailable_when_disconnected(
     fake_clients[0].set_connected(False)
     await hass.async_block_till_done()
     assert hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock")).state == "unavailable"
+
+async def test_brightness_from_off_powers_on_first(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    # The clock ignores every key but POWER while off, so POWER goes out and
+    # completes before the light sensor switch and the brightness run.
+    setup_entry.runtime_data.set_assumed(power=False, ldr=True)
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_BRIGHTNESS: 255})
+    assert fake_clients[0].sent == (
+        [Command.POWER, Command.LDR, Command.LDR] + [Command.DARKER] * 12 + [Command.BRIGHTER] * 9
+    )
+    state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
+    assert state.state == STATE_ON
+    assert state.attributes["brightness_level"] == 10
+    assert setup_entry.runtime_data.state.ldr is False
+
+
+async def test_color_and_brightness_from_off(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    setup_entry.runtime_data.set_assumed(power=False)
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_HS_COLOR: (120, 100), ATTR_BRIGHTNESS: 128})
+    assert fake_clients[0].sent == (
+        [Command.POWER, Command.GREEN] + [Command.DARKER] * 12 + [Command.BRIGHTER] * 5
+    )
+    state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
+    assert state.attributes["clock_color"] == "green"
+    assert state.attributes["brightness_level"] == 6
 ```
 
 **Step 2: Test laufen lassen**
@@ -3687,7 +3715,8 @@ class CltLight(CltEntity, LightEntity):
 `hs_color` gibt bei Regenbogen Weiß zurück. Die Karte erkennt den Regenbogen am Attribut `effect`.
 
 Laut Hardwaretest ignoriert die ausgeschaltete Uhr Farbbefehle, und eine Farbe schaltet sie nicht ein.
-Deshalb steht `POWER` vor der Farbe. Helligkeit aus HA landet auf Stufe 2..steps. Die unterste Stufe
+Deshalb steht `POWER` vor der Farbe. Der Job mit `POWER` und Farbe ist abgeschlossen, bevor
+`async_set_level` läuft: Bei ausgeschalteter Uhr lehnt es mit `clock_off` ab. Helligkeit aus HA landet auf Stufe 2..steps. Die unterste Stufe
 schaltet die Buchstaben aus, nur die `darker`-Taste erreicht sie. `async_set_level` schaltet einen
 automatischen Lichtsensor vorher auf manuell, sonst wirken heller/dunkler nicht.
 
