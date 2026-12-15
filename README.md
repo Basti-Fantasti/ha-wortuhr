@@ -59,6 +59,7 @@ Hinweise:
 - **Helligkeit:** Sie wirkt nur bei manueller Helligkeit. Steht der Lichtsensor auf automatisch, schaltet die Integration ihn vorher selbst auf manuell.
   Die Integration fährt erst auf die niedrigste Stufe und zählt dann hoch. Das dauert je nach Stufenzahl einige Sekunden.
   Auf der niedrigsten Stufe sind die Buchstaben aus. Diese Stufe erreicht nur die Taste Dunkler.
+  Bei automatischer Helligkeit zeigt das Licht keinen Helligkeitswert. Das Attribut `brightness_level` behält die zuletzt eingestellte Stufe.
 - **Heller und Dunkler:** Die Tasten wirken ebenfalls nur bei manueller Helligkeit.
 - **Sekunden anzeigen:** Die Uhr zeigt einige Sekunden lang die laufenden Sekunden und kehrt dann zur Uhrzeit zurück.
 - **Roh-Tasten Lichtsensor und Region:** Ein einzelner Druck zeigt die Einstellung auf der Uhr nur an und schaltet sie nicht um.
@@ -66,7 +67,11 @@ Hinweise:
 - **Mode:** Die Taste öffnet das Einstellungsmenü der Uhr. Es bleibt offen, bis man Zeit drückt.
   Tasten im Menü wirken dort womöglich anders, als die Integration annimmt.
 
-Die Entitäten sind nicht verfügbar, solange keine Verbindung zur Uhr besteht.
+Die Verfügbarkeit der Entitäten hängt von der Option „Verbindung halten“ ab:
+
+- **An (Standard):** Die Entitäten sind nicht verfügbar, sobald die Verbindung zur Uhr abreißt, zum Beispiel ohne Strom.
+- **Aus:** Die Integration verbindet sich nur zum Senden. Die Verfügbarkeit folgt der Bluetooth-Erkennung von Home Assistant.
+  Ist die Uhr nicht mehr per Bluetooth sichtbar, werden die Entitäten erst nach einigen Minuten nicht verfügbar.
 
 ## Angenommener Zustand
 
@@ -135,7 +140,8 @@ type: custom:clt-wortuhr-tile-card
 device_id: <Geräte-ID>
 ```
 
-Die Kachel zeigt Farbe, Übergang und Helligkeit und hat einen Ein/Aus-Knopf. Ein Tippen auf die Kachel öffnet die Fernbedienung als Popup.
+Die Kachel zeigt An oder Aus, die Helligkeitsstufe als Stufe/Stufenzahl und den Hinweis „angenommen“. Bei eingeschalteter Uhr färbt die Uhrfarbe Symbol und Knopf.
+Der Ein/Aus-Knopf schaltet die Uhr. Ein Tippen auf die Kachel öffnet die Fernbedienung als Popup.
 
 Beide Karten verstehen zusätzlich `name`. Ohne `name` zeigen sie den Gerätenamen.
 

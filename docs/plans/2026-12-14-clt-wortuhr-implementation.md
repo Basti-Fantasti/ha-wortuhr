@@ -8366,7 +8366,7 @@ HA neu starten.
       (Buchstaben noch sichtbar)
 - [ ] Helligkeit bei LDR = A: Helligkeit 50 % schaltet erst auf M und landet dann auf Stufe 6,
       der Lichtsensor-Schalter steht danach auf aus
-- [ ] Uhr vom Strom trennen → Entitäten werden innerhalb ~1 min `unavailable`; wieder einstecken → verfügbar
+- [ ] Mit „Verbindung halten“ an: Uhr vom Strom trennen → Entitäten werden innerhalb ~1 min `unavailable`; wieder einstecken → verfügbar
 - [ ] HA-Neustart: Zustand bleibt erhalten
 - [ ] Beide Karten im Kartenauswahl-Dialog sichtbar, visueller Editor funktioniert
 - [ ] Kachel öffnet die Fernbedienung, Escape und Klick daneben schließen sie
