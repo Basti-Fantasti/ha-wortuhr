@@ -1,0 +1,150 @@
+import type { HassEntity, HomeAssistant } from "./types";
+
+export const DOMAIN = "clt_wortuhr";
+export const CARD_VERSION = "0.1.0";
+
+export interface ClockColor {
+  key: string;
+  css: string;
+  hs?: [number, number];
+}
+
+export const COLORS: ClockColor[] = [
+  { key: "red", css: "#e53935", hs: [0, 100] },
+  { key: "green", css: "#43a047", hs: [120, 100] },
+  { key: "dark_blue", css: "#3949ab", hs: [240, 100] },
+  { key: "pink", css: "#d81b60", hs: [320, 100] },
+  { key: "white", css: "#f5f5f5", hs: [0, 0] },
+  { key: "light_blue", css: "#29b6f6", hs: [200, 100] },
+  { key: "yellow", css: "#fdd835", hs: [60, 100] },
+  {
+    key: "rainbow",
+    css: "conic-gradient(#e53935, #fdd835, #43a047, #29b6f6, #3949ab, #d81b60, #e53935)",
+  },
+];
+
+export const TRANSITIONS = ["normal", "fade", "matrix", "slide"] as const;
+
+/** Options of the region select, in the order the clock cycles through them. */
+export const REGIONS = ["de", "de_sw", "de_ba", "de_sa", "ch", "ch_x", "en", "fr", "it", "nl", "es"] as const;
+
+/** Label as the clock shows it: "de_sw" -> "DE SW". */
+export function regionLabel(option: string): string {
+  return option.toUpperCase().replace("_", " ");
+}
+
+export interface ClockEntities {
+  light?: string;
+  transition?: string;
+  region?: string;
+  ldr?: string;
+  /** Button entities by translation key, e.g. seconds, time, hour_plus. */
+  buttons: Record<string, string>;
+}
+
+/** Find the entities of one clock through the entity registry. */
+export function findEntities(hass: HomeAssistant, deviceId: string | undefined): ClockEntities {
+  const result: ClockEntities = { buttons: {} };
+  if (!deviceId) return result;
+  for (const entry of Object.values(hass.entities)) {
+    if (entry.platform !== DOMAIN || entry.device_id !== deviceId) continue;
+    const domain = entry.entity_id.split(".")[0];
+    const key = entry.translation_key ?? "";
+    if (domain === "light") result.light = entry.entity_id;
+    else if (domain === "select" && key === "transition") result.transition = entry.entity_id;
+    else if (domain === "select" && key === "region") result.region = entry.entity_id;
+    else if (domain === "switch" && key === "ldr") result.ldr = entry.entity_id;
+    else if (domain === "button" && key) result.buttons[key] = entry.entity_id;
+  }
+  return result;
+}
+
+export function firstClockDevice(hass: HomeAssistant): string | undefined {
+  return Object.values(hass.entities).find((e) => e.platform === DOMAIN && e.device_id)?.device_id ?? undefined;
+}
+
+export function deviceName(hass: HomeAssistant, deviceId?: string): string {
+  const device = deviceId ? hass.devices[deviceId] : undefined;
+  return device?.name_by_user || device?.name || "CLT Wortuhr";
+}
+
+export function colorOf(light?: HassEntity): ClockColor | undefined {
+  const key = light?.attributes.clock_color;
+  return COLORS.find((c) => c.key === key);
+}
+
+/** UI accent from the clock color, slightly desaturated. None for white and rainbow. */
+export function accentOf(color?: ClockColor): string | undefined {
+  if (!color?.hs || color.hs[1] === 0) return undefined;
+  return `hsl(${color.hs[0]} ${Math.round(color.hs[1] * 0.7)}% 55%)`;
+}
+
+export function isAvailable(entity?: HassEntity): boolean {
+  return !!entity && entity.state !== "unavailable";
+}
+
+const TEXT: Record<string, Record<string, string>> = {
+  de: {
+    choose_device: "Im Karteneditor eine Uhr wählen.",
+    no_entities: "Keine Entitäten zu dieser Uhr gefunden. Im Karteneditor eine andere Uhr wählen.",
+    unavailable: "Nicht erreichbar",
+    assumed: "angenommen",
+    assumed_hint: "Die Uhr meldet keinen Zustand. Abweichungen über das Menü abgleichen.",
+    sync: "Zustand abgleichen",
+    sync_hint: "Korrigiert nur, was Home Assistant annimmt. Es wird nichts gesendet.",
+    save: "Übernehmen",
+    on: "An",
+    power: "Ein/Aus",
+    brighter: "Heller",
+    darker: "Dunkler",
+    ldr: "Lichtsensor (automatisch)",
+    seconds: "Sekunden",
+    seconds_hint: "Zeigt kurz die Sekunden",
+    color: "Farbe",
+    transition: "Übergang",
+    level: "Helligkeitsstufe",
+    region: "Region",
+    mode: "Mode",
+    mode_hint: "Öffnet das Einstellungsmenü der Uhr, Zeit schließt es",
+    time: "Zeit",
+    hour: "Std",
+    minute: "Min",
+    device: "Uhr",
+    name: "Name (optional)",
+    show_time: "Tasten zum Stellen der Uhrzeit zeigen",
+  },
+  en: {
+    choose_device: "Choose a clock in the card editor.",
+    no_entities: "No entities found for this clock. Choose another clock in the card editor.",
+    unavailable: "Unavailable",
+    assumed: "assumed",
+    assumed_hint: "The clock reports no state. Correct differences from the menu.",
+    sync: "Correct state",
+    sync_hint: "Only corrects what Home Assistant assumes. Nothing is sent.",
+    save: "Apply",
+    on: "On",
+    power: "Power",
+    brighter: "Brighter",
+    darker: "Darker",
+    ldr: "Light sensor (automatic)",
+    seconds: "Seconds",
+    seconds_hint: "Shows the seconds briefly",
+    color: "Color",
+    transition: "Transition",
+    level: "Brightness level",
+    region: "Region",
+    mode: "Mode",
+    mode_hint: "Opens the clock's settings menu, Time closes it",
+    time: "Time",
+    hour: "Hr",
+    minute: "Min",
+    device: "Clock",
+    name: "Name (optional)",
+    show_time: "Show time setting keys",
+  },
+};
+
+export function t(hass: HomeAssistant | undefined, key: string): string {
+  const lang = hass?.language?.startsWith("de") ? "de" : "en";
+  return TEXT[lang][key] ?? key;
+}
