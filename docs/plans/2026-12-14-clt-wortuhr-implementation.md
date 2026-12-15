@@ -2112,10 +2112,10 @@ DEFAULT_INITIAL_REGION: Final = "DE"
 # Level 1 switches the letters off, HA brightness maps to 2..steps.
 MIN_BRIGHTNESS_STEPS: Final = 3
 MAX_BRIGHTNESS_STEPS: Final = 64
-# The hardware test lost commands below about 60 ms. LDR and REGION need
+# The hardware test lost commands below about 60 ms, hence the minimum. LDR and REGION need
 # several presses, each within about 1.5 s of the previous one, so the pause
 # must stay well below that window.
-MIN_COMMAND_DELAY_MS: Final = 20
+MIN_COMMAND_DELAY_MS: Final = 60
 MAX_COMMAND_DELAY_MS: Final = 1000
 
 IDENTIFY_TOGGLES: Final = 4
