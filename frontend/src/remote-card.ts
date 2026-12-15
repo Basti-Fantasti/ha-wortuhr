@@ -421,7 +421,7 @@ export class CltWortuhrRemoteCard extends LitElement {
       --clt-hover: color-mix(in srgb, var(--primary-text-color) 6%, var(--card-background-color));
     }
     ha-card {
-      padding: 16px;
+      padding: 16px 16px calc(16px + var(--clt-safe-bottom, 0px));
     }
     .card {
       container-type: inline-size;
@@ -715,7 +715,7 @@ export class CltWortuhrRemoteCard extends LitElement {
       .level-fill {
         transition: none;
       }
-      .key:active,
+      .key:not(:disabled):active,
       .swatch:active,
       .icon-btn:active {
         transform: none;

@@ -6235,6 +6235,7 @@ const TEXT: Record<string, Record<string, string>> = {
     no_entities: "Keine Entitäten zu dieser Uhr gefunden. Im Karteneditor eine andere Uhr wählen.",
     unavailable: "Nicht erreichbar",
     assumed: "angenommen",
+    assumed_state: "angenommener Zustand",
     assumed_hint: "Die Uhr meldet keinen Zustand. Abweichungen über das Menü abgleichen.",
     sync: "Zustand abgleichen",
     sync_hint: "Korrigiert nur, was Home Assistant annimmt. Es wird nichts gesendet.",
@@ -6277,6 +6278,7 @@ const TEXT: Record<string, Record<string, string>> = {
     no_entities: "No entities found for this clock. Choose another clock in the card editor.",
     unavailable: "Unavailable",
     assumed: "assumed",
+    assumed_state: "assumed state",
     assumed_hint: "The clock reports no state. Correct differences from the menu.",
     sync: "Correct state",
     sync_hint: "Only corrects what Home Assistant assumes. Nothing is sent.",
@@ -6758,7 +6760,7 @@ export class CltWortuhrRemoteCard extends LitElement {
       --clt-hover: color-mix(in srgb, var(--primary-text-color) 6%, var(--card-background-color));
     }
     ha-card {
-      padding: 16px;
+      padding: 16px 16px calc(16px + var(--clt-safe-bottom, 0px));
     }
     .card {
       container-type: inline-size;
@@ -7052,7 +7054,7 @@ export class CltWortuhrRemoteCard extends LitElement {
       .level-fill {
         transition: none;
       }
-      .key:active,
+      .key:not(:disabled):active,
       .swatch:active,
       .icon-btn:active {
         transform: none;
@@ -7162,15 +7164,25 @@ const THEME_VARS = [
   "--success-color",
   "--state-icon-color",
   "--mdc-dialog-scrim-color",
-  "--paper-font-body1_-_font-family",
-  "--mdc-typography-font-family",
+  "--ha-font-family-body",
 ];
+
+/** Copy the theme variables in effect at the tile onto the dialog. */
+function syncTheme(source: Element, dialog: HTMLElement): void {
+  const computed = getComputedStyle(source);
+  for (const name of THEME_VARS) {
+    const value = computed.getPropertyValue(name);
+    if (value) dialog.style.setProperty(name, value);
+    else dialog.style.removeProperty(name);
+  }
+}
 
 /** Modal dialog with a remote card. Appended to document.body, removes itself on close. */
 export class CltWortuhrDialog extends LitElement {
   static properties = { hass: { attribute: false }, config: { attribute: false } };
   hass?: HomeAssistant;
   config?: CardConfig;
+  private _downOnBackdrop = false;
 
   /** Close the dialog and remove it from the page. */
   close(): void {
@@ -7195,9 +7207,21 @@ export class CltWortuhrDialog extends LitElement {
     this.close();
   };
 
-  /** A click on the dialog element itself is a click on the backdrop. */
+  /** The backdrop, plus the transparent parts of the sheet around the card and the close key. */
+  private _isBackdrop(target: EventTarget | null): boolean {
+    if (target === this._dialog) return true;
+    return target instanceof HTMLElement && (target.classList.contains("sheet") || target.classList.contains("bar"));
+  }
+
+  private _onPointerDown = (ev: PointerEvent) => {
+    this._downOnBackdrop = this._isBackdrop(ev.target);
+  };
+
+  /** Close only when the press started and ended on the backdrop (no close after a drag out of the card). */
   private _onClick = (ev: MouseEvent) => {
-    if (ev.target === this._dialog) this.close();
+    const down = this._downOnBackdrop;
+    this._downOnBackdrop = false;
+    if (down && this._isBackdrop(ev.target)) this.close();
   };
 
   protected firstUpdated(): void {
@@ -7216,7 +7240,13 @@ export class CltWortuhrDialog extends LitElement {
   protected render() {
     const name = this.config?.name || (this.hass ? deviceName(this.hass, this.config?.device_id) : "");
     return html`
-      <dialog aria-label=${name} @cancel=${this._onCancel} @close=${this._finish} @click=${this._onClick}>
+      <dialog
+        aria-label=${name}
+        @cancel=${this._onCancel}
+        @close=${this._finish}
+        @pointerdown=${this._onPointerDown}
+        @click=${this._onClick}
+      >
         <div class="sheet">
           <div class="bar">
             <button class="close" autofocus aria-label=${t(this.hass, "close")} @click=${() => this.close()}>
@@ -7242,6 +7272,7 @@ export class CltWortuhrDialog extends LitElement {
       border: none;
       background: transparent;
       color: var(--primary-text-color);
+      font-family: var(--ha-font-family-body, inherit);
       overflow: auto;
       overscroll-behavior: contain;
     }
@@ -7301,6 +7332,7 @@ export class CltWortuhrDialog extends LitElement {
       }
       clt-wortuhr-remote-card {
         --ha-card-border-radius: 16px 16px 0 0;
+        --clt-safe-bottom: env(safe-area-inset-bottom, 0px);
       }
       @keyframes clt-rise {
         from {
@@ -7327,11 +7359,14 @@ export class CltWortuhrDialog extends LitElement {
 export class CltWortuhrTileCard extends LitElement {
   static properties = {
     hass: { attribute: false, noAccessor: true },
+    preview: { type: Boolean },
     _config: { state: true },
     _busy: { state: true },
     _error: { state: true },
   };
 
+  /** Set by HA in the card picker and editor: the tile must not open a dialog there. */
+  preview = false;
   private _hass?: HomeAssistant;
   private _config?: CardConfig;
   private _busy = false;
@@ -7378,15 +7413,19 @@ export class CltWortuhrTileCard extends LitElement {
   }
 
   getGridOptions() {
-    return { columns: 6, min_columns: 4, rows: 1, min_rows: 1 };
+    return { columns: 6, min_columns: 6, rows: 1, min_rows: 1 };
   }
 
+  /** A tile that is only moved (masonry re-layout, rotation) reconnects at once and keeps its dialog. */
   disconnectedCallback(): void {
-    this._dialog?.close();
-    this._dialog = undefined;
     window.clearTimeout(this._errorTimer);
     this._error = undefined;
     super.disconnectedCallback();
+    queueMicrotask(() => {
+      if (this.isConnected) return;
+      this._dialog?.close();
+      this._dialog = undefined;
+    });
   }
 
   protected shouldUpdate(changed: PropertyValues): boolean {
@@ -7396,14 +7435,15 @@ export class CltWortuhrTileCard extends LitElement {
     return hassChanged(changed.get("hass") as HomeAssistant | undefined, this._hass, [light]);
   }
 
+  protected updated(changed: PropertyValues): void {
+    const old = changed.get("hass") as HomeAssistant | undefined;
+    if (this._dialog && changed.has("hass") && old?.themes !== this._hass?.themes) syncTheme(this, this._dialog);
+  }
+
   private _open(): void {
-    if (this._dialog || !this._config) return;
+    if (this._dialog || !this._config || this.preview) return;
     const dialog = document.createElement("clt-wortuhr-dialog") as CltWortuhrDialog;
-    const computed = getComputedStyle(this);
-    for (const name of THEME_VARS) {
-      const value = computed.getPropertyValue(name);
-      if (value) dialog.style.setProperty(name, value);
-    }
+    syncTheme(this, dialog);
     dialog.hass = this._hass;
     dialog.config = this._config;
     dialog.addEventListener("closed", () => {
@@ -7451,6 +7491,7 @@ export class CltWortuhrTileCard extends LitElement {
     const steps = light?.attributes.brightness_steps ?? 10;
     const assumed = available && !!light?.attributes.assumed_state;
     const name = this._config.name || deviceName(hass, this._config.device_id);
+    const powerLabel = assumed ? `${t(hass, "power")} (${t(hass, "assumed_state")})` : t(hass, "power");
     const secondary = available
       ? [t(hass, on ? "on" : "off"), level ? `${level}/${steps}` : "", assumed ? t(hass, "assumed") : ""]
           .filter(Boolean)
@@ -7476,7 +7517,8 @@ export class CltWortuhrTileCard extends LitElement {
             class="power ${on ? "on" : ""} ${this._busy ? "busy" : ""}"
             ?disabled=${!available}
             aria-disabled=${this._busy ? "true" : "false"}
-            aria-label=${t(hass, "power")}
+            aria-label=${powerLabel}
+            title=${powerLabel}
             aria-pressed=${on ? "true" : "false"}
             @click=${() => this._toggle(lightId, on)}
           >
@@ -7532,7 +7574,6 @@ export class CltWortuhrTileCard extends LitElement {
       align-items: center;
       gap: 12px;
       height: 100%;
-      min-height: 56px;
       padding: 8px 0 8px 12px;
       background-color: transparent;
       text-align: start;
@@ -7634,7 +7675,7 @@ export class CltWortuhrTileCard extends LitElement {
         transition: none;
       }
       .open:active,
-      .power:active {
+      .power:not(:disabled):active {
         transform: none;
       }
       .busy {
@@ -7645,6 +7686,8 @@ export class CltWortuhrTileCard extends LitElement {
   `;
 }
 ```
+
+Bekannte Einschränkung: Die Zurück-Taste unter Android schließt den Dialog nicht, sie verlässt die Ansicht. Der Dialog verschwindet dabei mit der Kachel.
 
 **Step 2: `src/index.ts` erweitern**
 
