@@ -225,6 +225,16 @@ async def test_brightness_unknown_when_level_unknown(
     assert state.attributes["brightness_level"] is None
 
 
+async def test_brightness_unknown_while_light_sensor_is_automatic(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    # The light sensor sets the brightness; the last manual level is kept as attribute.
+    setup_entry.runtime_data.set_assumed(level=6, ldr=True)
+    state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
+    assert state.attributes[ATTR_BRIGHTNESS] is None
+    assert state.attributes["brightness_level"] == 6
+
+
 async def test_failed_power_job_sends_no_brightness(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:

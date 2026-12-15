@@ -53,8 +53,12 @@ class CltLight(CltEntity, LightEntity):
 
     @property
     def brightness(self) -> int | None:
-        level = self._device.state.level
-        return None if level is None else level_to_brightness(level, self._device.steps)
+        # With the automatic light sensor the clock picks the brightness itself.
+        # The last manual level stays visible as the brightness_level attribute.
+        state = self._device.state
+        if state.ldr or state.level is None:
+            return None
+        return level_to_brightness(state.level, self._device.steps)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
