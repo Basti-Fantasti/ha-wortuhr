@@ -31,7 +31,7 @@ from .const import (
     DEFAULT_KEEP_CONNECTED,
     DOMAIN,
 )
-from .protocol import REGIONS, Command
+from .protocol import REGIONS, TRANSITION_COMMANDS, Command
 from .state import ClockState, apply, plan_ldr, plan_level, plan_region, plan_toggle
 
 _LOGGER = logging.getLogger(__name__)
@@ -228,6 +228,20 @@ class CltDevice:
                 and self.state.power
             ):
                 self._set_state(replace(self.state, region=target))
+
+    async def async_set_transition(self, command: Command) -> None:
+        """Select a word transition, one of protocol.TRANSITION_COMMANDS.
+
+        A transition is a plain command, not a toggle. It is checked against the
+        power state under the sequence lock all the same: a POWER toggle still
+        in flight would make the check stale, and the clock ignores the key while
+        off. The assumed state follows from the sent command (_on_sent).
+        """
+        if command not in TRANSITION_COMMANDS:
+            raise ValueError(f"{command} is not a transition")
+        async with self._sequence_lock:
+            self._ensure_on()
+            await self.async_send([command])
 
     @callback
     def set_assumed(self, **changes: Any) -> None:

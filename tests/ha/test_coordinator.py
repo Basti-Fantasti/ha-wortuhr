@@ -36,8 +36,9 @@ async def _setup(hass: HomeAssistant, options: dict[str, Any]) -> MockConfigEntr
         lambda device: device.async_set_level(3),
         lambda device: device.async_set_ldr(True),
         lambda device: device.async_set_region("CH"),
+        lambda device: device.async_set_transition(Command.FADE),
     ],
-    ids=["level", "ldr", "region"],
+    ids=["level", "ldr", "region", "transition"],
 )
 async def test_commands_refused_while_clock_is_off(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], call

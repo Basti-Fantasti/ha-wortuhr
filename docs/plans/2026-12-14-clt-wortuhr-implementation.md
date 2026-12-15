@@ -2891,8 +2891,9 @@ async def _setup(hass: HomeAssistant, options: dict[str, Any]) -> MockConfigEntr
         lambda device: device.async_set_level(3),
         lambda device: device.async_set_ldr(True),
         lambda device: device.async_set_region("CH"),
+        lambda device: device.async_set_transition(Command.FADE),
     ],
-    ids=["level", "ldr", "region"],
+    ids=["level", "ldr", "region", "transition"],
 )
 async def test_commands_refused_while_clock_is_off(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], call
@@ -3120,7 +3121,7 @@ from .const import (
     DEFAULT_KEEP_CONNECTED,
     DOMAIN,
 )
-from .protocol import REGIONS, Command
+from .protocol import REGIONS, TRANSITION_COMMANDS, Command
 from .state import ClockState, apply, plan_ldr, plan_level, plan_region, plan_toggle
 
 _LOGGER = logging.getLogger(__name__)
@@ -3317,6 +3318,20 @@ class CltDevice:
                 and self.state.power
             ):
                 self._set_state(replace(self.state, region=target))
+
+    async def async_set_transition(self, command: Command) -> None:
+        """Select a word transition, one of protocol.TRANSITION_COMMANDS.
+
+        A transition is a plain command, not a toggle. It is checked against the
+        power state under the sequence lock all the same: a POWER toggle still
+        in flight would make the check stale, and the clock ignores the key while
+        off. The assumed state follows from the sent command (_on_sent).
+        """
+        if command not in TRANSITION_COMMANDS:
+            raise ValueError(f"{command} is not a transition")
+        async with self._sequence_lock:
+            self._ensure_on()
+            await self.async_send([command])
 
     @callback
     def set_assumed(self, **changes: Any) -> None:
@@ -3921,7 +3936,9 @@ git commit -m "Add light entity with assumed state, colors and brightness"
 **Files:**
 - Modify: `custom_components/clt_wortuhr/select.py`
 - Modify: `custom_components/clt_wortuhr/switch.py`
+- Modify: `custom_components/clt_wortuhr/coordinator.py` (`async_set_transition`, siehe Task 11)
 - Test: `tests/ha/test_select_switch.py`
+- Modify: `tests/ha/test_coordinator.py` (Fall `transition` in `test_commands_refused_while_clock_is_off`)
 
 **Step 1: Failing Test schreiben**
 
@@ -3930,8 +3947,10 @@ git commit -m "Add light entity with assumed state, colors and brightness"
 
 from homeassistant.components.select import ATTR_OPTION, DOMAIN as SELECT_DOMAIN, SERVICE_SELECT_OPTION
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
-from homeassistant.const import ATTR_ENTITY_ID, SERVICE_TURN_OFF, SERVICE_TURN_ON
+from homeassistant.const import ATTR_ASSUMED_STATE, ATTR_ENTITY_ID, SERVICE_TURN_OFF, SERVICE_TURN_ON
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.clt_wortuhr.protocol import Command
@@ -3944,10 +3963,12 @@ async def test_select_transition(
 ) -> None:
     entity_id = entity_id_for(hass, SELECT_DOMAIN, "transition")
     assert hass.states.get(entity_id).state == "normal"
+    assert hass.states.get(entity_id).attributes["options"] == ["normal", "fade", "matrix", "slide"]
     await hass.services.async_call(
         SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "matrix"}, blocking=True
     )
     assert fake_clients[0].sent == [Command.MATRIX]
+    assert setup_entry.runtime_data.state.transition is Command.MATRIX
     assert hass.states.get(entity_id).state == "matrix"
 
 
@@ -3956,32 +3977,89 @@ async def test_select_region(
 ) -> None:
     entity_id = entity_id_for(hass, SELECT_DOMAIN, "region")
     assert hass.states.get(entity_id).state == "de"
+    assert hass.states.get(entity_id).attributes["options"] == [
+        "de", "de_sw", "de_ba", "de_sa", "ch", "ch_x", "en", "fr", "it", "nl", "es"
+    ]
     await hass.services.async_call(
         SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "fr"}, blocking=True
     )
     # One press shows the current region, seven more move DE -> FR.
-    assert fake_clients[0].sent == [Command.REGION] * 8
+    assert fake_clients[0].calls == [([Command.REGION] * 8, None, True)]
     assert setup_entry.runtime_data.state.region == "FR"
     assert hass.states.get(entity_id).state == "fr"
+
+
+async def test_select_same_region_sends_nothing(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "region")
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "de"}, blocking=True
+    )
+    assert fake_clients[0].calls == []
+    assert hass.states.get(entity_id).state == "de"
 
 
 async def test_ldr_switch_presses_twice_only_on_change(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
     entity_id = entity_id_for(hass, SWITCH_DOMAIN, "ldr")
+    assert hass.states.get(entity_id).state == "off"
     await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: entity_id}, blocking=True)
     assert fake_clients[0].sent == []
     await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: entity_id}, blocking=True)
-    assert fake_clients[0].sent == [Command.LDR, Command.LDR]
+    assert fake_clients[0].calls == [([Command.LDR, Command.LDR], None, True)]
     assert hass.states.get(entity_id).state == "on"
     await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: entity_id}, blocking=True)
     assert fake_clients[0].sent == [Command.LDR, Command.LDR]
+    await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[0].sent == [Command.LDR] * 4
+    assert hass.states.get(entity_id).state == "off"
+
+
+@pytest.mark.parametrize(
+    ("domain", "key", "service", "data"),
+    [
+        (SELECT_DOMAIN, "transition", SERVICE_SELECT_OPTION, {ATTR_OPTION: "fade"}),
+        (SELECT_DOMAIN, "region", SERVICE_SELECT_OPTION, {ATTR_OPTION: "ch"}),
+        (SWITCH_DOMAIN, "ldr", SERVICE_TURN_ON, {}),
+    ],
+    ids=["transition", "region", "ldr"],
+)
+async def test_refused_while_clock_is_off(
+    hass: HomeAssistant,
+    setup_entry: MockConfigEntry,
+    fake_clients: list[FakeClient],
+    domain: str,
+    key: str,
+    service: str,
+    data: dict[str, str],
+) -> None:
+    setup_entry.runtime_data.set_assumed(power=False)
+    entity_id = entity_id_for(hass, domain, key)
+    state_before = hass.states.get(entity_id).state
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(domain, service, {ATTR_ENTITY_ID: entity_id, **data}, blocking=True)
+    assert err.value.translation_key == "clock_off"
+    assert fake_clients[0].calls == []
+    assert hass.states.get(entity_id).state == state_before
+
+
+@pytest.mark.parametrize(
+    ("domain", "key"),
+    [(SELECT_DOMAIN, "transition"), (SELECT_DOMAIN, "region"), (SWITCH_DOMAIN, "ldr")],
+)
+async def test_assumed_state_flag(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, domain: str, key: str
+) -> None:
+    assert hass.states.get(entity_id_for(hass, domain, key)).attributes[ATTR_ASSUMED_STATE] is True
 ```
 
 **Step 2: Test laufen lassen**
 
-Run: `.\tools\run-tests.ps1 tests/ha/test_select_switch.py -q`
-Expected: FAIL (`select transition not registered`)
+Run: `.\tools\run-tests.ps1 tests/ha/test_select_switch.py tests/ha/test_coordinator.py -q`
+Expected: FAIL (`select transition not registered`, `switch ldr not registered` und
+`'CltDevice' object has no attribute 'async_set_transition'`)
 
 **Step 3: `select.py`**
 
@@ -4024,7 +4102,7 @@ class CltTransitionSelect(CltEntity, SelectEntity):
         return self._device.state.transition.name.lower()
 
     async def async_select_option(self, option: str) -> None:
-        await self._device.async_send([OPTIONS[option]])
+        await self._device.async_set_transition(OPTIONS[option])
 
 
 class CltRegionSelect(CltEntity, SelectEntity):
@@ -4043,6 +4121,10 @@ class CltRegionSelect(CltEntity, SelectEntity):
 
 Die Uhr hat keinen Befehl für eine bestimmte Region. `async_set_region` drückt REGION einmal zum
 Anzeigen. Danach drückt es so oft, bis die Zielregion erreicht ist (DE → ES: 11 Drücke).
+
+Übergänge sind einfache Befehle, keine Umschalter. Die ausgeschaltete Uhr ignoriert sie aber. Deshalb
+geht die Auswahl über `CltDevice.async_set_transition` (Task 11). Die Methode prüft unter dem
+Sequenz-Lock, ob die Uhr an ist, und meldet sonst `clock_off` wie LDR und REGION.
 
 **Step 4: `switch.py`**
 
@@ -4094,7 +4176,8 @@ Expected: alle PASS
 **Step 6: Commit**
 
 ```bash
-git add custom_components/clt_wortuhr/select.py custom_components/clt_wortuhr/switch.py tests/ha/test_select_switch.py
+git add custom_components/clt_wortuhr/select.py custom_components/clt_wortuhr/switch.py custom_components/clt_wortuhr/coordinator.py \
+  tests/ha/test_select_switch.py tests/ha/test_coordinator.py
 git commit -m "Add transition and region selects and light sensor switch"
 ```
 
