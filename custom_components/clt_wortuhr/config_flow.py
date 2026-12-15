@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -30,6 +32,8 @@ from .const import (
     DEFAULT_KEEP_CONNECTED,
     DOMAIN,
     IDENTIFY_DELAY,
+    IDENTIFY_STOP_TIMEOUT,
+    IDENTIFY_TIMEOUT,
     IDENTIFY_TOGGLES,
     MAX_BRIGHTNESS_STEPS,
     MAX_COMMAND_DELAY_MS,
@@ -38,9 +42,14 @@ from .const import (
 )
 from .protocol import REGIONS, Command, is_clock_name
 
+_LOGGER = logging.getLogger(__name__)
+
 
 async def async_identify(hass: HomeAssistant, address: str, name: str) -> None:
-    """Switch the clock off and on twice so the user can see which one it is."""
+    """Switch the clock off and on twice so the user can see which one it is.
+
+    Raises CltConnectionError or TimeoutError (after IDENTIFY_TIMEOUT seconds).
+    """
     client = CltClient(
         name,
         lambda: async_ble_device_from_address(hass, address, connectable=True),
@@ -50,9 +59,14 @@ async def async_identify(hass: HomeAssistant, address: str, name: str) -> None:
     )
     await client.start()
     try:
-        await client.send([Command.POWER] * IDENTIFY_TOGGLES)
+        async with asyncio.timeout(IDENTIFY_TIMEOUT):
+            await client.send([Command.POWER] * IDENTIFY_TOGGLES)
     finally:
-        await client.stop()
+        try:
+            async with asyncio.timeout(IDENTIFY_STOP_TIMEOUT):
+                await client.stop()
+        except TimeoutError:
+            _LOGGER.debug("%s: identify client did not stop in time", name)
 
 
 def _display_name(info: BluetoothServiceInfoBleak) -> str:
@@ -87,6 +101,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(address, raise_on_progress=False)
             self._abort_if_unique_id_configured()
             self._discovery = self._candidates[address]
+            self.context["title_placeholders"] = {"name": _display_name(self._discovery)}
             return await self.async_step_bluetooth_confirm()
 
         configured = self._async_current_ids(include_ignore=False)
@@ -123,7 +138,10 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         try:
             await async_identify(self.hass, self._discovery.address, _display_name(self._discovery))
-        except (CltConnectionError, TimeoutError):
+        except CltConnectionError as err:
+            # Some toggles reached the clock: it may be off now.
+            errors["base"] = "identify_incomplete" if err.sent > 0 else "cannot_connect"
+        except TimeoutError:
             errors["base"] = "cannot_connect"
         return self.async_show_form(step_id="identify", data_schema=vol.Schema({}), errors=errors)
 
@@ -160,8 +178,20 @@ class CltOptionsFlow(OptionsFlow):
     """Change brightness steps, command pause and connection mode."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            steps = user_input[CONF_BRIGHTNESS_STEPS]
+            if steps != int(steps):
+                errors[CONF_BRIGHTNESS_STEPS] = "invalid_steps"
+            else:
+                # NumberSelector returns floats.
+                return self.async_create_entry(
+                    data={
+                        **user_input,
+                        CONF_BRIGHTNESS_STEPS: int(steps),
+                        CONF_COMMAND_DELAY_MS: int(user_input[CONF_COMMAND_DELAY_MS]),
+                    }
+                )
         options = self.config_entry.options
         schema = vol.Schema(
             {
@@ -191,4 +221,6 @@ class CltOptionsFlow(OptionsFlow):
                 ): bool,
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema)
+        if user_input is not None:
+            schema = self.add_suggested_values_to_schema(schema, user_input)
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

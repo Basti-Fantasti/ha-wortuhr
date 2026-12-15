@@ -29,6 +29,10 @@ MAX_COMMAND_DELAY_MS: Final = 1000
 
 IDENTIFY_TOGGLES: Final = 4
 IDENTIFY_DELAY: Final = 1.0
+# Seconds the identify sequence may take, including the connection, and the
+# disconnect afterwards.
+IDENTIFY_TIMEOUT: Final = 30
+IDENTIFY_STOP_TIMEOUT: Final = 10
 
 EFFECT_RAINBOW: Final = "rainbow"
 

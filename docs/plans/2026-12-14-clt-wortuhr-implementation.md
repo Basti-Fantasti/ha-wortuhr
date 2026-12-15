@@ -5180,7 +5180,9 @@ git commit -m "Add set_assumed_state service"
 
 **Files:**
 - Create: `custom_components/clt_wortuhr/config_flow.py`
+- Modify: `custom_components/clt_wortuhr/const.py` (`IDENTIFY_TIMEOUT`, `IDENTIFY_STOP_TIMEOUT`)
 - Modify: `custom_components/clt_wortuhr/coordinator.py` (`steps` als `int`)
+- Modify: `custom_components/clt_wortuhr/translations/en.json`, `de.json`
 - Test: `tests/ha/test_config_flow.py`
 - Modify: `tests/ha/test_coordinator.py` (Options wirken nach dem Reload)
 
@@ -5191,6 +5193,7 @@ git commit -m "Add set_assumed_state service"
 ```python
 """Tests for the config and options flow."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -5198,6 +5201,7 @@ import pytest
 from homeassistant.config_entries import SOURCE_BLUETOOTH, SOURCE_USER
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
+from homeassistant.helpers.translation import async_get_translations
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.clt_wortuhr.client import CltConnectionError
@@ -5306,6 +5310,31 @@ async def test_identify_failure_shows_error(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
+async def test_interrupted_identify_shows_incomplete(hass: HomeAssistant) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
+    )
+    with patch(f"{FLOW}.async_identify", AsyncMock(side_effect=CltConnectionError("x", sent=1))):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "identify"})
+    assert result["errors"] == {"base": "identify_incomplete"}
+
+
+async def test_identify_timeout_stops_client(hass: HomeAssistant) -> None:
+    client = _mock_client()
+    client.send.side_effect = _hang
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
+    )
+    with patch(f"{FLOW}.CltClient", return_value=client), patch(f"{FLOW}.IDENTIFY_TIMEOUT", 0.01):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "identify"})
+    assert result["errors"] == {"base": "cannot_connect"}
+    client.stop.assert_awaited_once()
+
+
+async def _hang(*_args: object, **_kwargs: object) -> None:
+    await asyncio.Event().wait()
+
+
 def _mock_client() -> MagicMock:
     client = MagicMock()
     client.start = AsyncMock()
@@ -5320,6 +5349,9 @@ async def test_async_identify_toggles_power(hass: HomeAssistant) -> None:
         await async_identify(hass, ADDRESS, NAME)
     args, kwargs = factory.call_args
     assert args[0] == NAME
+    with patch(f"{FLOW}.async_ble_device_from_address", return_value="device") as lookup:
+        assert args[1]() == "device"
+    lookup.assert_called_once_with(hass, ADDRESS, connectable=True)
     assert kwargs["command_delay"] == IDENTIFY_DELAY
     assert kwargs["keep_connected"] is False
     client.start.assert_awaited_once()
@@ -5335,6 +5367,14 @@ async def test_async_identify_stops_client_on_error(hass: HomeAssistant) -> None
     client.stop.assert_awaited_once()
 
 
+async def test_async_identify_does_not_wait_forever_for_stop(hass: HomeAssistant) -> None:
+    client = _mock_client()
+    client.stop.side_effect = _hang
+    with patch(f"{FLOW}.CltClient", return_value=client), patch(f"{FLOW}.IDENTIFY_STOP_TIMEOUT", 0.01):
+        await async_identify(hass, ADDRESS, NAME)
+    client.stop.assert_awaited_once()
+
+
 async def test_user_flow_lists_clocks(hass: HomeAssistant) -> None:
     other = make_service_info(address="AA:BB:CC:DD:EE:99", name="SomeLamp")
     with patch(f"{FLOW}.async_discovered_service_info", return_value=[make_service_info(), other]):
@@ -5342,8 +5382,19 @@ async def test_user_flow_lists_clocks(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"address": ADDRESS})
     assert result["type"] is FlowResultType.MENU
+    (progress,) = hass.config_entries.flow.async_progress()
+    assert progress["context"]["title_placeholders"] == {"name": NAME}
     result = await _finish(hass, result["flow_id"])
     assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_user_flow_aborts_when_clock_was_set_up_meanwhile(hass: HomeAssistant) -> None:
+    with patch(f"{FLOW}.async_discovered_service_info", return_value=[make_service_info()]):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS}).add_to_hass(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"address": ADDRESS})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
 
 
 async def test_user_flow_skips_configured_and_foreign_devices(hass: HomeAssistant) -> None:
@@ -5379,6 +5430,35 @@ async def test_already_configured(hass: HomeAssistant) -> None:
     assert result["reason"] == "already_configured"
 
 
+async def test_second_discovery_aborts_in_progress(hass: HomeAssistant) -> None:
+    await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
+    )
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info()
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_in_progress"
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+async def test_flow_translations(hass: HomeAssistant, language: str) -> None:
+    config = await async_get_translations(hass, language, "config", {DOMAIN})
+    options = await async_get_translations(hass, language, "options", {DOMAIN})
+    prefix = f"component.{DOMAIN}"
+    for key in (
+        "config.abort.already_configured",
+        "config.abort.already_in_progress",
+        "config.abort.no_devices_found",
+        "config.error.cannot_connect",
+        "config.error.identify_incomplete",
+        "config.step.identify.title",
+    ):
+        assert f"{prefix}.{key}" in config, f"{language}: {key} missing"
+    for key in ("options.step.init.title", "options.error.invalid_steps"):
+        assert f"{prefix}.{key}" in options, f"{language}: {key} missing"
+
+
 async def test_options_flow(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS})
     entry.add_to_hass(hass)
@@ -5390,6 +5470,33 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options == {CONF_BRIGHTNESS_STEPS: 16, CONF_COMMAND_DELAY_MS: 200, CONF_KEEP_CONNECTED: False}
+
+
+async def test_options_flow_stores_whole_numbers(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_BRIGHTNESS_STEPS: 16.0, CONF_COMMAND_DELAY_MS: 200.0, CONF_KEEP_CONNECTED: True},
+    )
+    assert entry.options[CONF_BRIGHTNESS_STEPS] == 16
+    assert isinstance(entry.options[CONF_BRIGHTNESS_STEPS], int)
+    assert entry.options[CONF_COMMAND_DELAY_MS] == 200
+    assert isinstance(entry.options[CONF_COMMAND_DELAY_MS], int)
+
+
+async def test_options_flow_rejects_fractional_steps(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_BRIGHTNESS_STEPS: 3.5, CONF_COMMAND_DELAY_MS: 150, CONF_KEEP_CONNECTED: True},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {CONF_BRIGHTNESS_STEPS: "invalid_steps"}
+    assert entry.options == {}
 
 
 @pytest.mark.parametrize(
@@ -5444,6 +5551,9 @@ Run: `.\tools\run-tests.ps1 tests/ha/test_config_flow.py tests/ha/test_coordinat
 Expected: FAIL (`ImportError: cannot import name 'async_identify'` beim Sammeln von
 `test_config_flow.py`; `test_options_flow_reloads_with_new_options` mit `UnknownHandler`)
 
+Die Tests mit hängendem `send` bzw. `stop` setzen die Zeitgrenzen herunter. Fehlt die Begrenzung,
+hängen sie; `--timeout=10` macht daraus einen Fehlschlag.
+
 **Step 3: `config_flow.py`**
 
 ```python
@@ -5451,6 +5561,8 @@ Expected: FAIL (`ImportError: cannot import name 'async_identify'` beim Sammeln 
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -5479,6 +5591,8 @@ from .const import (
     DEFAULT_KEEP_CONNECTED,
     DOMAIN,
     IDENTIFY_DELAY,
+    IDENTIFY_STOP_TIMEOUT,
+    IDENTIFY_TIMEOUT,
     IDENTIFY_TOGGLES,
     MAX_BRIGHTNESS_STEPS,
     MAX_COMMAND_DELAY_MS,
@@ -5487,9 +5601,14 @@ from .const import (
 )
 from .protocol import REGIONS, Command, is_clock_name
 
+_LOGGER = logging.getLogger(__name__)
+
 
 async def async_identify(hass: HomeAssistant, address: str, name: str) -> None:
-    """Switch the clock off and on twice so the user can see which one it is."""
+    """Switch the clock off and on twice so the user can see which one it is.
+
+    Raises CltConnectionError or TimeoutError (after IDENTIFY_TIMEOUT seconds).
+    """
     client = CltClient(
         name,
         lambda: async_ble_device_from_address(hass, address, connectable=True),
@@ -5499,9 +5618,14 @@ async def async_identify(hass: HomeAssistant, address: str, name: str) -> None:
     )
     await client.start()
     try:
-        await client.send([Command.POWER] * IDENTIFY_TOGGLES)
+        async with asyncio.timeout(IDENTIFY_TIMEOUT):
+            await client.send([Command.POWER] * IDENTIFY_TOGGLES)
     finally:
-        await client.stop()
+        try:
+            async with asyncio.timeout(IDENTIFY_STOP_TIMEOUT):
+                await client.stop()
+        except TimeoutError:
+            _LOGGER.debug("%s: identify client did not stop in time", name)
 
 
 def _display_name(info: BluetoothServiceInfoBleak) -> str:
@@ -5536,6 +5660,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(address, raise_on_progress=False)
             self._abort_if_unique_id_configured()
             self._discovery = self._candidates[address]
+            self.context["title_placeholders"] = {"name": _display_name(self._discovery)}
             return await self.async_step_bluetooth_confirm()
 
         configured = self._async_current_ids(include_ignore=False)
@@ -5572,7 +5697,10 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         try:
             await async_identify(self.hass, self._discovery.address, _display_name(self._discovery))
-        except (CltConnectionError, TimeoutError):
+        except CltConnectionError as err:
+            # Some toggles reached the clock: it may be off now.
+            errors["base"] = "identify_incomplete" if err.sent > 0 else "cannot_connect"
+        except TimeoutError:
             errors["base"] = "cannot_connect"
         return self.async_show_form(step_id="identify", data_schema=vol.Schema({}), errors=errors)
 
@@ -5609,8 +5737,20 @@ class CltOptionsFlow(OptionsFlow):
     """Change brightness steps, command pause and connection mode."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            steps = user_input[CONF_BRIGHTNESS_STEPS]
+            if steps != int(steps):
+                errors[CONF_BRIGHTNESS_STEPS] = "invalid_steps"
+            else:
+                # NumberSelector returns floats.
+                return self.async_create_entry(
+                    data={
+                        **user_input,
+                        CONF_BRIGHTNESS_STEPS: int(steps),
+                        CONF_COMMAND_DELAY_MS: int(user_input[CONF_COMMAND_DELAY_MS]),
+                    }
+                )
         options = self.config_entry.options
         schema = vol.Schema(
             {
@@ -5640,7 +5780,9 @@ class CltOptionsFlow(OptionsFlow):
                 ): bool,
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema)
+        if user_input is not None:
+            schema = self.add_suggested_values_to_schema(schema, user_input)
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
 ```
 
 Der beworbene Name trägt beim echten Modul ein angehängtes CR/LF (`BT22191\r\n`). `_display_name`
@@ -5653,29 +5795,94 @@ ausschaltet und HA-Helligkeit auf 2..steps abgebildet wird.
 Die Region steht in der Auswahl kleingeschrieben (`ch_x`, passend zu `selector.region` aus Task 15) und
 wird großgeschrieben gespeichert (`CH_X`), so wie `ClockState.region` sie erwartet.
 
-**Step 4: `coordinator.py` – Stufenzahl als `int`**
+Identify ist begrenzt: Verbindung und Senden dürfen zusammen `IDENTIFY_TIMEOUT` Sekunden dauern,
+das Trennen danach `IDENTIFY_STOP_TIMEOUT`. Eine Zeitüberschreitung beim Senden meldet
+`cannot_connect`, ein hängendes `stop()` wird nur protokolliert. Bricht die Folge ab, nachdem schon
+Drücke gesendet waren (`err.sent > 0`), meldet der Flow `identify_incomplete`: Die Uhr kann dann aus
+sein, und der Schritt `initial_state` erinnert daran.
 
-`NumberSelector` liefert `float`. In `CltDevice.__init__` die Zeile für `self.steps` ersetzen:
+`NumberSelector` liefert `float`. Der Options Flow speichert deshalb ganze Zahlen und lehnt eine
+gebrochene Stufenzahl (`3.5`) mit `invalid_steps` ab. Den Bereich prüft schon der Selector.
+
+**Step 4: Konstanten in `const.py`**
+
+Unter `IDENTIFY_DELAY` ergänzen:
+
+```python
+# Seconds the identify sequence may take, including the connection, and the
+# disconnect afterwards.
+IDENTIFY_TIMEOUT: Final = 30
+IDENTIFY_STOP_TIMEOUT: Final = 10
+```
+
+**Step 5: Übersetzungen**
+
+In beiden Dateien unter `config` bzw. `options` ändern und ergänzen (Task 9 zeigt die vollständigen
+Dateien). Englisch:
+
+```json
+"identify": "Identify (the clock flickers four times)",
+```
+
+```json
+"identify": {
+  "title": "Identify",
+  "description": "The clock flickers four times. Submit to return."
+},
+```
+
+```json
+"description": "The clock cannot report its state. Tell Home Assistant what it shows right now. If you used Identify, check whether the clock is on.",
+```
+
+```json
+"error": {
+  "cannot_connect": "Could not connect to the clock.",
+  "identify_incomplete": "Identify was interrupted. The clock may have been switched; check whether it is on."
+},
+"abort": {
+  "already_configured": "This clock is already set up.",
+  "already_in_progress": "Setup of this clock is already in progress.",
+  "no_devices_found": "No CLT clock found. Check that it is powered and within Bluetooth range, then try again."
+}
+```
+
+Unter `options.step.init` `"title": "Settings"` und unter `options`:
+
+```json
+"error": { "invalid_steps": "Enter a whole number." }
+```
+
+(Deutsch: Menüpunkt „Identifizieren (die Uhr blinkt viermal)“, Beschreibung „Die Uhr blinkt viermal.
+Absenden, um zurückzukehren.“; an die Beschreibung von `initial_state` „Wenn du Identifizieren benutzt
+hast, prüfe, ob die Uhr an ist.“ anhängen; „Identifizieren wurde unterbrochen. Die Uhr wurde
+möglicherweise umgeschaltet; prüfe, ob sie an ist.“, „Die Einrichtung dieser Uhr läuft bereits.“,
+Titel „Einstellungen“, „Bitte eine ganze Zahl eingeben.“) `test_flow_translations` prüft die Schlüssel in
+beiden Sprachen.
+
+**Step 6: `coordinator.py` – Stufenzahl als `int`**
+
+Optionen, die nicht aus dem Options Flow stammen, können `float` enthalten. In `CltDevice.__init__`
+die Zeile für `self.steps` ersetzen:
 
 ```python
         # The options flow stores numbers as float (NumberSelector).
         self.steps: int = int(entry.options.get(CONF_BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_STEPS))
 ```
 
-Die Befehlspause wird ohnehin durch 1000 geteilt und darf `float` bleiben. Der Options-Test übergibt
-`int`, der Vergleich `16 == 16.0` bleibt gültig.
+Die Befehlspause wird ohnehin durch 1000 geteilt.
 
-**Step 5: Tests laufen lassen**
+**Step 7: Tests laufen lassen**
 
 Run: `.\tools\run-tests.ps1 tests/ha/test_config_flow.py tests/ha/test_coordinator.py -q`
 Expected: alle PASS
 
-**Step 6: Gesamtlauf**
+**Step 8: Gesamtlauf**
 
 Run: `.\tools\run-tests.ps1 -q`
 Expected: alle PASS
 
-**Step 7: Commit**
+**Step 9: Commit**
 
 ```bash
 git add custom_components/clt_wortuhr tests/ha/test_config_flow.py tests/ha/test_coordinator.py

@@ -10,17 +10,17 @@
         "title": "CLT word clock {name}",
         "description": "Address: {address}\nSignal: {rssi} dBm",
         "menu_options": {
-          "identify": "Identify (clock switches off and on twice)",
+          "identify": "Identify (the clock flickers four times)",
           "initial_state": "Continue"
         }
       },
       "identify": {
         "title": "Identify",
-        "description": "The clock should have switched off and on twice. Submit to return."
+        "description": "The clock flickers four times. Submit to return."
       },
       "initial_state": {
         "title": "Current state",
-        "description": "The clock cannot report its state. Tell Home Assistant what it shows right now.",
+        "description": "The clock cannot report its state. Tell Home Assistant what it shows right now. If you used Identify, check whether the clock is on.",
         "data": {
           "initial_power": "Clock is on",
           "initial_ldr": "Light sensor is active (brightness automatic)",
@@ -31,15 +31,20 @@
         }
       }
     },
-    "error": { "cannot_connect": "Could not connect to the clock." },
+    "error": {
+      "cannot_connect": "Could not connect to the clock.",
+      "identify_incomplete": "Identify was interrupted. The clock may have been switched; check whether it is on."
+    },
     "abort": {
       "already_configured": "This clock is already set up.",
+      "already_in_progress": "Setup of this clock is already in progress.",
       "no_devices_found": "No CLT clock found. Check that it is powered and within Bluetooth range, then try again."
     }
   },
   "options": {
     "step": {
       "init": {
+        "title": "Settings",
         "data": {
           "brightness_steps": "Brightness steps",
           "command_delay_ms": "Pause between commands (ms)",
@@ -51,7 +56,8 @@
           "keep_connected": "Off: connect only when sending, disconnect after 30 seconds."
         }
       }
-    }
+    },
+    "error": { "invalid_steps": "Enter a whole number." }
   },
   "entity": {
     "light": {
