@@ -4251,7 +4251,7 @@ git commit -m "Add transition and region selects and light sensor switch"
 ### Task 14: Buttons
 
 **Files:**
-- Modify: `custom_components/clt_wortuhr/button.py`
+- Modify: `custom_components/clt_wortuhr/button.py`, `custom_components/clt_wortuhr/coordinator.py`
 - Test: `tests/ha/test_button.py`
 
 **Step 1: Failing Test schreiben**
@@ -4259,16 +4259,20 @@ git commit -m "Add transition and region selects and light sensor switch"
 ```python
 """Tests for button entities."""
 
+import asyncio
+
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN, SERVICE_PRESS
-from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.const import ATTR_ENTITY_ID, EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.clt_wortuhr.const import DOMAIN
+from custom_components.clt_wortuhr.coordinator import CltDevice
 from custom_components.clt_wortuhr.protocol import Command
 
-from .conftest import ADDRESS, FakeClient, entity_id_for
+from .conftest import FakeClient, entity_id_for, wait_until_held
 
 
 async def test_hour_plus(
@@ -4277,6 +4281,7 @@ async def test_hour_plus(
     entity_id = entity_id_for(hass, BUTTON_DOMAIN, "hour_plus")
     await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
     assert fake_clients[0].sent == [Command.HOUR_PLUS]
+    assert fake_clients[0].calls == [([Command.HOUR_PLUS], None, False)]
 
 
 async def test_seconds_button_changes_no_state(
@@ -4298,6 +4303,27 @@ async def test_brighter_updates_known_level(
     assert setup_entry.runtime_data.state.level == 4
 
 
+async def test_button_is_sent_while_clock_is_off(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    setup_entry.runtime_data.set_assumed(power=False, level=3)
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, "darker")
+    await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert fake_clients[0].sent == [Command.DARKER]
+    assert setup_entry.runtime_data.state.level == 3
+
+
+async def test_button_send_failure(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, "time")
+    fake_clients[0].fail_after = 0
+    with pytest.raises(HomeAssistantError) as err:
+        await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+    assert err.value.translation_key == "send_failed"
+    assert fake_clients[0].sent == []
+
+
 async def test_raw_buttons_disabled_by_default(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
     registry = er.async_get(hass)
     raw = [e for e in er.async_entries_for_config_entry(registry, setup_entry.entry_id) if "_raw_" in e.unique_id]
@@ -4311,6 +4337,71 @@ async def test_total_button_count(hass: HomeAssistant, setup_entry: MockConfigEn
         e for e in er.async_entries_for_config_entry(registry, setup_entry.entry_id) if e.domain == BUTTON_DOMAIN
     ]
     assert len(buttons) == 24
+    assert len({e.unique_id for e in buttons}) == 24
+
+
+@pytest.mark.parametrize(
+    ("key", "category"),
+    [
+        ("time", None),
+        ("seconds", None),
+        ("brighter", None),
+        ("darker", None),
+        ("mode", EntityCategory.CONFIG),
+        ("hour_plus", EntityCategory.CONFIG),
+        ("hour_minus", EntityCategory.CONFIG),
+        ("minute_plus", EntityCategory.CONFIG),
+        ("minute_minus", EntityCategory.CONFIG),
+    ],
+)
+async def test_button_entity_category(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, key: str, category: EntityCategory | None
+) -> None:
+    entry = er.async_get(hass).async_get(entity_id_for(hass, BUTTON_DOMAIN, key))
+    assert entry.entity_category is category
+
+
+async def test_raw_power_toggles_without_planning(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    await device.async_press(Command.POWER)
+    await device.async_press(Command.POWER)
+    assert fake_clients[0].sent == [Command.POWER, Command.POWER]
+    assert device.state.power is True
+
+
+async def test_set_power_plans_after_a_running_raw_power(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    fake_clients[0].hold_after = 0
+    press = hass.async_create_task(device.async_press(Command.POWER))
+    await wait_until_held(fake_clients[0])
+    power = hass.async_create_task(device.async_set_power(False))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    # Release before asserting: a failed assertion must not leave the press held.
+    waited = not power.done()
+    calls_while_held = list(fake_clients[0].calls)
+    fake_clients[0].release()
+    await press
+    await power
+    assert waited
+    assert calls_while_held == [([Command.POWER], None, False)]
+    assert fake_clients[0].sent == [Command.POWER]
+    assert device.state.power is False
+
+
+@pytest.mark.parametrize("command", [Command.LDR, Command.REGION])
+async def test_raw_ldr_and_region_settle_like_a_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], command: Command
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    before = device.state
+    await device.async_press(command)
+    assert fake_clients[0].calls == [([command], None, True)]
+    assert device.state == before
 ```
 
 **Step 2: Test laufen lassen**
@@ -4318,7 +4409,29 @@ async def test_total_button_count(hass: HomeAssistant, setup_entry: MockConfigEn
 Run: `.\tools\run-tests.ps1 tests/ha/test_button.py -q`
 Expected: FAIL
 
-**Step 3: `button.py`**
+**Step 3: `CltDevice.async_press` und `button.py`**
+
+In `coordinator.py` vor `set_assumed`:
+
+```python
+    async def async_press(self, command: Command) -> None:
+        """Send one remote key as the user pressed it, without checking the state.
+
+        The assumed state follows from the sent command (_on_sent). POWER always
+        toggles, but runs under the sequence lock: a power, LDR or REGION
+        sequence planned from the assumed state must not overlap with it. A
+        single LDR or REGION press only shows the setting; it is sent as a
+        sequence job, so the settle pause keeps a following LDR or REGION
+        sequence from counting it as its first press.
+        """
+        if command is Command.POWER:
+            async with self._sequence_lock:
+                await self.async_send([command])
+            return
+        await self.async_send([command], sequence=command in (Command.LDR, Command.REGION))
+```
+
+`button.py`:
 
 ```python
 """Buttons: one per remote key; keys covered by other entities are disabled by default."""
@@ -4328,6 +4441,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -4344,8 +4458,12 @@ class CltButtonDescription(ButtonEntityDescription):
     command: Command
 
 
-def _main(key: str, command: Command, icon: str) -> CltButtonDescription:
-    return CltButtonDescription(key=key, translation_key=key, command=command, icon=icon)
+def _main(
+    key: str, command: Command, icon: str, category: EntityCategory | None = None
+) -> CltButtonDescription:
+    return CltButtonDescription(
+        key=key, translation_key=key, command=command, icon=icon, entity_category=category
+    )
 
 
 def _raw(command: Command) -> CltButtonDescription:
@@ -4361,12 +4479,12 @@ def _raw(command: Command) -> CltButtonDescription:
 
 BUTTONS: tuple[CltButtonDescription, ...] = (
     _main("time", Command.TIME, "mdi:clock-outline"),
-    _main("mode", Command.MODE, "mdi:swap-horizontal"),
+    _main("mode", Command.MODE, "mdi:swap-horizontal", EntityCategory.CONFIG),
     _main("seconds", Command.SECONDS, "mdi:timer-outline"),
-    _main("hour_plus", Command.HOUR_PLUS, "mdi:clock-plus-outline"),
-    _main("hour_minus", Command.HOUR_MINUS, "mdi:clock-minus-outline"),
-    _main("minute_plus", Command.MINUTE_PLUS, "mdi:plus"),
-    _main("minute_minus", Command.MINUTE_MINUS, "mdi:minus"),
+    _main("hour_plus", Command.HOUR_PLUS, "mdi:clock-plus-outline", EntityCategory.CONFIG),
+    _main("hour_minus", Command.HOUR_MINUS, "mdi:clock-minus-outline", EntityCategory.CONFIG),
+    _main("minute_plus", Command.MINUTE_PLUS, "mdi:plus", EntityCategory.CONFIG),
+    _main("minute_minus", Command.MINUTE_MINUS, "mdi:minus", EntityCategory.CONFIG),
     _main("brighter", Command.BRIGHTER, "mdi:brightness-7"),
     _main("darker", Command.DARKER, "mdi:brightness-5"),
     *(
@@ -4408,13 +4526,23 @@ class CltButton(CltEntity, ButtonEntity):
         self.entity_description = description
 
     async def async_press(self) -> None:
-        await self._device.async_send([self.entity_description.command])
+        await self._device.async_press(self.entity_description.command)
 ```
 
 Die Übersetzungsschlüssel `raw_power`, `raw_ldr`, `raw_region` aus Task 9 passen zu `_raw()`:
 `Command.POWER` → `raw_power`, `Command.LDR` → `raw_ldr`, `Command.REGION` → `raw_region`.
 Nur POWER, Farben, Übergänge und heller/dunkler ändern als Roh-Taste den angenommenen Zustand.
 Ein einzelner LDR- oder REGION-Druck zeigt nur die Einstellung an.
+
+Tasten sind reine Tastendrücke: Sie senden genau einen Befehl ohne Prüfung auf eine ausgeschaltete Uhr.
+Bei ausgeschalteter Uhr ändert `apply()` den Zustand nur für POWER. Die Roh-Taste POWER schaltet immer um, läuft aber unter der
+Sequenzsperre. Ohne Sperre würde ein `async_set_power`, das während eines noch laufenden Roh-POWER plant,
+vom veralteten Zustand ausgehen und die Uhr zurückschalten. Roh-LDR und Roh-REGION gehen als
+Sequenz-Job raus: Die Settle-Pause danach verhindert, dass eine direkt folgende LDR- oder
+REGION-Sequenz den Einzeldruck als ihren ersten Druck mitzählt und so einen Schritt zu weit schaltet.
+
+Stunde/Minute ± und `mode` stellen die Uhr ein und tragen `EntityCategory.CONFIG`, wie Region und
+Lichtsensor. `time`, `seconds`, heller und dunkler bleiben ohne Kategorie.
 
 Die Taste `mode` öffnet ein Einstellungsmenü der Uhr, das nicht von selbst schließt. Die Taste `time`
 schließt es wieder. Die Taste `seconds` zeigt kurz die laufenden Sekunden, danach wieder die Uhrzeit.
@@ -4427,7 +4555,8 @@ Expected: alle PASS
 **Step 5: Commit**
 
 ```bash
-git add custom_components/clt_wortuhr/button.py tests/ha/test_button.py
+git add custom_components/clt_wortuhr/button.py custom_components/clt_wortuhr/coordinator.py \
+  tests/ha/test_button.py
 git commit -m "Add button entities for all remote keys"
 ```
 

@@ -243,6 +243,22 @@ class CltDevice:
             self._ensure_on()
             await self.async_send([command])
 
+    async def async_press(self, command: Command) -> None:
+        """Send one remote key as the user pressed it, without checking the state.
+
+        The assumed state follows from the sent command (_on_sent). POWER always
+        toggles, but runs under the sequence lock: a power, LDR or REGION
+        sequence planned from the assumed state must not overlap with it. A
+        single LDR or REGION press only shows the setting; it is sent as a
+        sequence job, so the settle pause keeps a following LDR or REGION
+        sequence from counting it as its first press.
+        """
+        if command is Command.POWER:
+            async with self._sequence_lock:
+                await self.async_send([command])
+            return
+        await self.async_send([command], sequence=command in (Command.LDR, Command.REGION))
+
     @callback
     def set_assumed(self, **changes: Any) -> None:
         """Overwrite parts of the assumed state without sending anything."""
