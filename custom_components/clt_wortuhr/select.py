@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from homeassistant.components.select import SelectEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -43,7 +44,8 @@ class CltRegionSelect(CltEntity, SelectEntity):
     """Language and spelling variant behind the REGION key (DE, DE SW, ..., ES)."""
 
     _attr_assumed_state = True
-    _attr_options = REGION_OPTIONS
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = list(REGION_OPTIONS)
 
     @property
     def current_option(self) -> str:

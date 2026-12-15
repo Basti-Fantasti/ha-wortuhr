@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -22,6 +23,7 @@ class CltLdrSwitch(CltEntity, SwitchEntity):
     """Light sensor with assumed state. Switching presses LDR twice."""
 
     _attr_assumed_state = True
+    _attr_entity_category = EntityCategory.CONFIG
 
     @property
     def is_on(self) -> bool:

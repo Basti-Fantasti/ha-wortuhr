@@ -2938,6 +2938,27 @@ async def test_set_power_plans_after_a_running_toggle(
     assert device.state.power is False
 
 
+async def test_transition_waits_for_a_running_power_toggle(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    fake_clients[0].hold_after = 0
+    power = hass.async_create_task(device.async_set_power(False))
+    await wait_until_held(fake_clients[0])
+    transition = hass.async_create_task(device.async_set_transition(Command.FADE))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not transition.done()
+    assert fake_clients[0].calls == [([Command.POWER], None, False)]
+    fake_clients[0].release()
+    await power
+    with pytest.raises(ServiceValidationError) as err:
+        await transition
+    assert err.value.translation_key == "clock_off"
+    assert fake_clients[0].sent == [Command.POWER]
+    assert device.state.transition is Command.NORMAL
+
+
 async def test_set_level_validates_before_pressing_ldr(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
@@ -3947,9 +3968,16 @@ git commit -m "Add light entity with assumed state, colors and brightness"
 
 from homeassistant.components.select import ATTR_OPTION, DOMAIN as SELECT_DOMAIN, SERVICE_SELECT_OPTION
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
-from homeassistant.const import ATTR_ASSUMED_STATE, ATTR_ENTITY_ID, SERVICE_TURN_OFF, SERVICE_TURN_ON
+from homeassistant.const import (
+    ATTR_ASSUMED_STATE,
+    ATTR_ENTITY_ID,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    EntityCategory,
+)
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -3970,6 +3998,21 @@ async def test_select_transition(
     assert fake_clients[0].sent == [Command.MATRIX]
     assert setup_entry.runtime_data.state.transition is Command.MATRIX
     assert hass.states.get(entity_id).state == "matrix"
+
+
+async def test_select_transition_send_failure(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "transition")
+    fake_clients[0].fail_after = 0
+    with pytest.raises(HomeAssistantError) as err:
+        await hass.services.async_call(
+            SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "slide"}, blocking=True
+        )
+    assert err.value.translation_key == "send_failed"
+    assert fake_clients[0].sent == []
+    assert setup_entry.runtime_data.state.transition is Command.NORMAL
+    assert hass.states.get(entity_id).state == "normal"
 
 
 async def test_select_region(
@@ -4053,6 +4096,21 @@ async def test_assumed_state_flag(
     hass: HomeAssistant, setup_entry: MockConfigEntry, domain: str, key: str
 ) -> None:
     assert hass.states.get(entity_id_for(hass, domain, key)).attributes[ATTR_ASSUMED_STATE] is True
+
+
+@pytest.mark.parametrize(
+    ("domain", "key", "category"),
+    [
+        (SELECT_DOMAIN, "transition", None),
+        (SELECT_DOMAIN, "region", EntityCategory.CONFIG),
+        (SWITCH_DOMAIN, "ldr", EntityCategory.CONFIG),
+    ],
+)
+async def test_entity_category(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, domain: str, key: str, category: EntityCategory | None
+) -> None:
+    entry = er.async_get(hass).async_get(entity_id_for(hass, domain, key))
+    assert entry.entity_category is category
 ```
 
 **Step 2: Test laufen lassen**
@@ -4069,6 +4127,7 @@ Expected: FAIL (`select transition not registered`, `switch ldr not registered` 
 from __future__ import annotations
 
 from homeassistant.components.select import SelectEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -4109,7 +4168,8 @@ class CltRegionSelect(CltEntity, SelectEntity):
     """Language and spelling variant behind the REGION key (DE, DE SW, ..., ES)."""
 
     _attr_assumed_state = True
-    _attr_options = REGION_OPTIONS
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = list(REGION_OPTIONS)
 
     @property
     def current_option(self) -> str:
@@ -4136,6 +4196,7 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -4153,6 +4214,7 @@ class CltLdrSwitch(CltEntity, SwitchEntity):
     """Light sensor with assumed state. Switching presses LDR twice."""
 
     _attr_assumed_state = True
+    _attr_entity_category = EntityCategory.CONFIG
 
     @property
     def is_on(self) -> bool:
@@ -4167,6 +4229,9 @@ class CltLdrSwitch(CltEntity, SwitchEntity):
 
 Der erste LDR-Druck zeigt nur „A“ oder „M“ an, erst der zweite schaltet um. Die Sekundenanzeige ist
 kein Schalter mehr, sondern eine Taste (Task 14).
+
+Region und Lichtsensor sind Geräteeinstellungen und tragen `EntityCategory.CONFIG`. Der Übergang
+bleibt ohne Kategorie, weil er wie die Farbe zur Anzeige gehört.
 
 **Step 5: Tests laufen lassen**
 

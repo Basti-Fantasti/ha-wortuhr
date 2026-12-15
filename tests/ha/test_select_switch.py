@@ -2,9 +2,16 @@
 
 from homeassistant.components.select import ATTR_OPTION, DOMAIN as SELECT_DOMAIN, SERVICE_SELECT_OPTION
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
-from homeassistant.const import ATTR_ASSUMED_STATE, ATTR_ENTITY_ID, SERVICE_TURN_OFF, SERVICE_TURN_ON
+from homeassistant.const import (
+    ATTR_ASSUMED_STATE,
+    ATTR_ENTITY_ID,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    EntityCategory,
+)
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -25,6 +32,21 @@ async def test_select_transition(
     assert fake_clients[0].sent == [Command.MATRIX]
     assert setup_entry.runtime_data.state.transition is Command.MATRIX
     assert hass.states.get(entity_id).state == "matrix"
+
+
+async def test_select_transition_send_failure(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "transition")
+    fake_clients[0].fail_after = 0
+    with pytest.raises(HomeAssistantError) as err:
+        await hass.services.async_call(
+            SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "slide"}, blocking=True
+        )
+    assert err.value.translation_key == "send_failed"
+    assert fake_clients[0].sent == []
+    assert setup_entry.runtime_data.state.transition is Command.NORMAL
+    assert hass.states.get(entity_id).state == "normal"
 
 
 async def test_select_region(
@@ -108,3 +130,18 @@ async def test_assumed_state_flag(
     hass: HomeAssistant, setup_entry: MockConfigEntry, domain: str, key: str
 ) -> None:
     assert hass.states.get(entity_id_for(hass, domain, key)).attributes[ATTR_ASSUMED_STATE] is True
+
+
+@pytest.mark.parametrize(
+    ("domain", "key", "category"),
+    [
+        (SELECT_DOMAIN, "transition", None),
+        (SELECT_DOMAIN, "region", EntityCategory.CONFIG),
+        (SWITCH_DOMAIN, "ldr", EntityCategory.CONFIG),
+    ],
+)
+async def test_entity_category(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, domain: str, key: str, category: EntityCategory | None
+) -> None:
+    entry = er.async_get(hass).async_get(entity_id_for(hass, domain, key))
+    assert entry.entity_category is category

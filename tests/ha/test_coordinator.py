@@ -83,6 +83,27 @@ async def test_set_power_plans_after_a_running_toggle(
     assert device.state.power is False
 
 
+async def test_transition_waits_for_a_running_power_toggle(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    fake_clients[0].hold_after = 0
+    power = hass.async_create_task(device.async_set_power(False))
+    await wait_until_held(fake_clients[0])
+    transition = hass.async_create_task(device.async_set_transition(Command.FADE))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not transition.done()
+    assert fake_clients[0].calls == [([Command.POWER], None, False)]
+    fake_clients[0].release()
+    await power
+    with pytest.raises(ServiceValidationError) as err:
+        await transition
+    assert err.value.translation_key == "clock_off"
+    assert fake_clients[0].sent == [Command.POWER]
+    assert device.state.transition is Command.NORMAL
+
+
 async def test_set_level_validates_before_pressing_ldr(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
