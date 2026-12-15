@@ -7,26 +7,35 @@ import asyncio
 import pytest
 from bleak.exc import BleakError
 
-from custom_components.clt_wortuhr.client import CltClient, CltConnectionError
+from custom_components.clt_wortuhr.client import SEQUENCE_SETTLE, CltClient, CltConnectionError
 from custom_components.clt_wortuhr.protocol import Command, encode
+
+real_sleep = asyncio.sleep
 
 
 class FakeBleakClient:
     """Stands in for a connected BleakClient."""
 
-    def __init__(self, fail_writes: int = 0) -> None:
+    def __init__(
+        self,
+        fail_writes: int = 0,
+        fail_on: set[int] | None = None,
+        error: type[Exception] = BleakError,
+    ) -> None:
         self.writes: list[bytes] = []
         self.is_connected = True
         self.fail_writes = fail_writes
+        self.fail_on = fail_on or set()
+        self.error = error
+        self.attempts = 0
 
     async def write_gatt_char(self, uuid: str, data: bytes, response: bool) -> None:
-        if self.fail_writes:
-            self.fail_writes -= 1
-            raise BleakError("write failed")
+        attempt = self.attempts
+        self.attempts += 1
+        if self.fail_writes or attempt in self.fail_on:
+            self.fail_writes = max(0, self.fail_writes - 1)
+            raise self.error("write failed")
         self.writes.append(data)
-
-    async def start_notify(self, uuid, callback) -> None:
-        return None
 
     async def disconnect(self) -> None:
         self.is_connected = False
@@ -48,15 +57,33 @@ class FakeConnector:
         return self.client
 
 
-def make_client(connector, device: object | None = "dev", **kwargs) -> CltClient:
+class Sleeps:
+    """Replaces asyncio.sleep: records the arguments and returns at once."""
+
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+
+    async def __call__(self, delay: float) -> None:
+        self.calls.append(delay)
+
+
+def make_client(
+    connector, device: object | None = "dev", command_delay: float = 0, **kwargs
+) -> CltClient:
     return CltClient(
         "BT150095",
         lambda: device,
-        command_delay=0,
+        command_delay=command_delay,
         keep_connected=False,
         connector=connector,
         **kwargs,
     )
+
+
+async def run_loop() -> None:
+    """Let every ready task run for a few iterations."""
+    for _ in range(5):
+        await real_sleep(0)
 
 
 async def test_sends_in_order() -> None:
@@ -71,22 +98,48 @@ async def test_sends_in_order() -> None:
     assert [name for _, name in client.history] == ["POWER", "RED"]
 
 
+async def test_command_delay_is_applied_after_every_command() -> None:
+    sleeps = Sleeps()
+    client = make_client(FakeConnector(FakeBleakClient()), command_delay=0.25, sleep=sleeps)
+    await client.start()
+    await client.send([Command.POWER, Command.RED, Command.GREEN])
+    await client.stop()
+    assert sleeps.calls == [0.25, 0.25, 0.25]
+
+
 async def test_retries_once_after_write_error() -> None:
     fake = FakeBleakClient(fail_writes=1)
     connector = FakeConnector(fake)
-    client = make_client(connector)
+    sent: list[Command] = []
+    client = make_client(connector, on_sent=sent.append)
     await client.start()
     assert await client.send([Command.RED]) is True
     await client.stop()
     assert fake.writes == [encode(Command.RED)]
+    assert connector.connects == 2
+    assert sent == [Command.RED]
+    assert [name for _, name in client.history] == ["RED"]
+
+
+async def test_resumes_non_sequence_job_without_repeating_sent_commands() -> None:
+    fake = FakeBleakClient(fail_on={1})
+    connector = FakeConnector(fake)
+    sent: list[Command] = []
+    client = make_client(connector, on_sent=sent.append)
+    await client.start()
+    assert await client.send([Command.POWER, Command.RED, Command.GREEN]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.POWER), encode(Command.RED), encode(Command.GREEN)]
+    assert sent == [Command.POWER, Command.RED, Command.GREEN]
     assert connector.connects == 2
 
 
 async def test_raises_after_second_failure() -> None:
     client = make_client(FakeConnector(FakeBleakClient(fail_writes=2)))
     await client.start()
-    with pytest.raises(CltConnectionError):
+    with pytest.raises(CltConnectionError) as info:
         await client.send([Command.RED])
+    assert info.value.sent == 0
     await client.stop()
 
 
@@ -114,6 +167,61 @@ async def test_newer_job_with_same_key_supersedes_older() -> None:
     assert fake.writes == [encode(Command.BRIGHTER)]
 
 
+async def test_supersede_in_the_middle_of_a_job_stops_it() -> None:
+    fake = FakeBleakClient()
+    sent: list[Command] = []
+    tasks: list[asyncio.Task[bool]] = []
+
+    async def sleep(delay: float) -> None:
+        # Runs after the first command: a newer job arrives meanwhile.
+        if not tasks:
+            tasks.append(asyncio.create_task(client.send([Command.BRIGHTER], key="brightness")))
+            await real_sleep(0)
+
+    client = make_client(FakeConnector(fake), command_delay=0.1, on_sent=sent.append, sleep=sleep)
+    await client.start()
+    assert await client.send([Command.DARKER] * 5, key="brightness") is False
+    assert await tasks[0] is True
+    await client.stop()
+    assert sent == [Command.DARKER, Command.BRIGHTER]
+    assert fake.writes == [encode(Command.DARKER), encode(Command.BRIGHTER)]
+
+
+async def test_jobs_without_key_are_never_superseded() -> None:
+    gate = asyncio.Event()
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake, gate))
+    await client.start()
+    first = asyncio.create_task(client.send([Command.DARKER], key="brightness"))
+    await run_loop()
+    plain = asyncio.create_task(client.send([Command.LDR, Command.LDR]))
+    plain_again = asyncio.create_task(client.send([Command.POWER]))
+    second = asyncio.create_task(client.send([Command.BRIGHTER], key="brightness"))
+    await run_loop()
+    gate.set()
+    assert await first is False
+    assert await plain is True
+    assert await plain_again is True
+    assert await second is True
+    await client.stop()
+    assert fake.writes == [encode(c) for c in (Command.LDR, Command.LDR, Command.POWER, Command.BRIGHTER)]
+
+
+async def test_different_keys_are_independent() -> None:
+    gate = asyncio.Event()
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake, gate))
+    await client.start()
+    one = asyncio.create_task(client.send([Command.DARKER], key="brightness"))
+    two = asyncio.create_task(client.send([Command.RED], key="color"))
+    await run_loop()
+    gate.set()
+    assert await one is True
+    assert await two is True
+    await client.stop()
+    assert fake.writes == [encode(Command.DARKER), encode(Command.RED)]
+
+
 async def test_listeners_see_connection_changes() -> None:
     seen: list[bool] = []
     client = make_client(FakeConnector(FakeBleakClient()))
@@ -122,3 +230,166 @@ async def test_listeners_see_connection_changes() -> None:
     await client.send([Command.RED])
     await client.stop()
     assert seen == [True, False]
+
+
+async def test_eof_error_fails_the_job_but_not_the_worker() -> None:
+    fake = FakeBleakClient(fail_writes=2, error=EOFError)
+    client = make_client(FakeConnector(fake))
+    await client.start()
+    with pytest.raises(CltConnectionError):
+        await client.send([Command.RED])
+    assert await client.send([Command.GREEN]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.GREEN)]
+
+
+async def test_unexpected_error_fails_the_job_but_not_the_worker() -> None:
+    fake = FakeBleakClient(fail_writes=1, error=RuntimeError)
+    client = make_client(FakeConnector(fake))
+    await client.start()
+    with pytest.raises(CltConnectionError):
+        await client.send([Command.RED])
+    assert await client.send([Command.GREEN]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.GREEN)]
+
+
+async def test_failing_on_sent_callback_does_not_break_sending() -> None:
+    def broken(_command: Command) -> None:
+        raise ValueError("boom")
+
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake), on_sent=broken)
+    await client.start()
+    assert await client.send([Command.RED, Command.GREEN]) is True
+    assert await client.send([Command.POWER]) is True
+    await client.stop()
+    assert len(fake.writes) == 3
+
+
+async def test_failing_listener_does_not_break_sending() -> None:
+    def broken(_connected: bool) -> None:
+        raise ValueError("boom")
+
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake))
+    client.add_listener(broken)
+    await client.start()
+    assert await client.send([Command.RED]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.RED)]
+
+
+async def test_stop_fails_queued_and_in_flight_jobs() -> None:
+    gate = asyncio.Event()  # never set: the first job hangs while connecting
+    client = make_client(FakeConnector(FakeBleakClient(), gate))
+    await client.start()
+    in_flight = asyncio.create_task(client.send([Command.RED]))
+    await run_loop()
+    queued = asyncio.create_task(client.send([Command.GREEN]))
+    await run_loop()
+    await client.stop()
+    with pytest.raises(CltConnectionError):
+        await in_flight
+    with pytest.raises(CltConnectionError):
+        await queued
+    with pytest.raises(CltConnectionError):
+        await client.send([Command.RED])
+
+
+async def test_sequence_is_not_resumed_after_a_partial_failure() -> None:
+    fake = FakeBleakClient(fail_on={1})
+    connector = FakeConnector(fake)
+    sent: list[Command] = []
+    sleeps = Sleeps()
+    client = make_client(connector, on_sent=sent.append, sleep=sleeps)
+    await client.start()
+    with pytest.raises(CltConnectionError) as info:
+        await client.send([Command.LDR, Command.LDR], sequence=True)
+    assert info.value.sent == 1
+    assert sleeps.calls[-1] == SEQUENCE_SETTLE  # settles after a failure too
+    await client.stop()
+    assert fake.writes == [encode(Command.LDR)]
+    assert sent == [Command.LDR]
+    assert connector.connects == 1
+
+
+async def test_sequence_failing_at_the_first_command_is_retried_once() -> None:
+    fake = FakeBleakClient(fail_on={0})
+    connector = FakeConnector(fake)
+    client = make_client(connector)
+    await client.start()
+    assert await client.send([Command.REGION] * 3, sequence=True) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.REGION)] * 3
+    assert connector.connects == 2
+
+
+async def test_sequence_failing_twice_at_the_first_command_reports_nothing_sent() -> None:
+    client = make_client(FakeConnector(FakeBleakClient(fail_writes=2)))
+    await client.start()
+    with pytest.raises(CltConnectionError) as info:
+        await client.send([Command.LDR, Command.LDR], sequence=True)
+    assert info.value.sent == 0
+    await client.stop()
+
+
+async def test_sequence_cannot_have_a_key() -> None:
+    client = make_client(FakeConnector(FakeBleakClient()))
+    await client.start()
+    with pytest.raises(ValueError):
+        await client.send([Command.LDR], key="x", sequence=True)
+    await client.stop()
+
+
+async def test_settle_wait_follows_a_sequence_but_not_a_normal_job() -> None:
+    sleeps = Sleeps()
+    client = make_client(
+        FakeConnector(FakeBleakClient()), command_delay=0.5, sequence_settle=7.0, sleep=sleeps
+    )
+    await client.start()
+    await client.send([Command.RED])
+    await client.send([Command.GREEN])
+    assert sleeps.calls == [0.5, 0.5]
+    await client.send([Command.LDR, Command.LDR], sequence=True)
+    await client.send([Command.POWER])
+    await client.stop()
+    assert sleeps.calls == [0.5, 0.5, 0.5, 0.5, 7.0, 0.5]
+
+
+async def test_idle_timeout_disconnects_in_on_demand_mode() -> None:
+    fake = FakeBleakClient()
+    seen: list[bool] = []
+    client = make_client(FakeConnector(fake), idle_timeout=0)
+    client.add_listener(seen.append)
+    await client.start()
+    await client.send([Command.RED])
+    await run_loop()
+    assert fake.is_connected is False
+    assert client.connected is False
+    assert seen == [True, False]
+    await client.stop()
+
+
+async def test_new_send_cancels_the_idle_timer() -> None:
+    gate = asyncio.Event()
+
+    async def sleep(delay: float) -> None:
+        await gate.wait()
+
+    client = make_client(FakeConnector(FakeBleakClient()), idle_timeout=1000, sleep=sleep)
+    await client.start()
+    gate.set()
+    await client.send([Command.RED])
+    await run_loop()
+    assert client._idle_handle is not None  # armed once the queue is empty
+    gate.clear()
+    second = asyncio.create_task(client.send([Command.GREEN]))
+    await run_loop()
+    assert client._idle_handle is None  # cancelled while the job runs
+    gate.set()
+    await second
+    await run_loop()
+    assert client._idle_handle is not None
+    await client.stop()
+    assert client._idle_handle is None
