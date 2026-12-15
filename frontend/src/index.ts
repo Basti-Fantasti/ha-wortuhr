@@ -1,5 +1,6 @@
 import { CltWortuhrRemoteCard } from "./remote-card";
 import { CARD_VERSION } from "./model";
+import { CltWortuhrDialog, CltWortuhrTileCard } from "./tile-card";
 
 declare global {
   interface Window {
@@ -23,6 +24,16 @@ registerCard({
   type: "clt-wortuhr-remote-card",
   name: "CLT Wortuhr Remote",
   description: "All keys of the CLT remote with state display.",
+  preview: true,
+});
+
+define("clt-wortuhr-dialog", CltWortuhrDialog);
+define("clt-wortuhr-tile-card", CltWortuhrTileCard);
+
+registerCard({
+  type: "clt-wortuhr-tile-card",
+  name: "CLT Wortuhr Tile",
+  description: "Compact tile with power key. Tap to open the remote.",
   preview: true,
 });
 

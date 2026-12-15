@@ -4,14 +4,16 @@ import type { CardConfig, HomeAssistant } from "./types";
 import {
   COLORS,
   DOMAIN,
+  EntityCache,
   REGIONS,
   TRANSITIONS,
   type ClockEntities,
   accentOf,
   colorOf,
   deviceName,
-  findEntities,
+  errorText,
   firstClockDevice,
+  hassChanged,
   isAvailable,
   regionLabel,
   t,
@@ -33,13 +35,6 @@ interface KeyOptions {
   run: () => void;
 }
 
-interface ServiceError {
-  message?: string;
-  translation_domain?: string;
-  translation_key?: string;
-  translation_placeholders?: Record<string, unknown>;
-}
-
 export class CltWortuhrRemoteCard extends LitElement {
   static properties = {
     hass: { attribute: false },
@@ -56,7 +51,7 @@ export class CltWortuhrRemoteCard extends LitElement {
   private _busy: ReadonlySet<string> = new Set();
   private _error?: string;
   private _errorTimer?: number;
-  private _cache?: { entities: HomeAssistant["entities"]; deviceId?: string; result: ClockEntities };
+  private _lookup = new EntityCache();
 
   static getConfigElement(): HTMLElement {
     return document.createElement("clt-wortuhr-card-editor");
@@ -94,39 +89,26 @@ export class CltWortuhrRemoteCard extends LitElement {
 
   /** Entities of the configured clock, cached per entity registry and device. */
   private _entities(): ClockEntities {
-    const hass = this.hass!;
-    const deviceId = this._config?.device_id;
-    const cache = this._cache;
-    if (!cache || cache.entities !== hass.entities || cache.deviceId !== deviceId) {
-      this._cache = { entities: hass.entities, deviceId, result: findEntities(hass, deviceId) };
-    }
-    return this._cache!.result;
+    return this._lookup.get(this.hass!, this._config?.device_id);
   }
 
   /** Render only when the config, the card's own state or one of the clock's entities changed. */
   protected shouldUpdate(changed: PropertyValues): boolean {
     if (!changed.has("hass") || changed.size > 1) return true;
-    const old = changed.get("hass") as HomeAssistant | undefined;
-    const hass = this.hass;
-    if (!old || !hass) return true;
-    if (
-      old.entities !== hass.entities ||
-      old.devices !== hass.devices ||
-      old.language !== hass.language ||
-      old.themes !== hass.themes
-    ) {
-      return true;
-    }
+    if (!this.hass) return true;
     const ents = this._entities();
-    return [ents.light, ents.transition, ents.region, ents.ldr].some(
-      (id) => id !== undefined && old.states[id] !== hass.states[id],
-    );
+    return hassChanged(changed.get("hass") as HomeAssistant | undefined, this.hass, [
+      ents.light,
+      ents.transition,
+      ents.region,
+      ents.ldr,
+    ]);
   }
 
   /** The value binding runs before the options exist on first render; set it again afterwards. */
   protected updated(): void {
     const select = this.renderRoot.querySelector<HTMLSelectElement>("select.region");
-    const region = this._cache?.result.region;
+    const region = this.hass ? this._entities().region : undefined;
     if (!select || !region || this._busy.has("region")) return;
     const value = this.hass?.states[region]?.state ?? "";
     if (select.value !== value && (value === "" || [...select.options].some((o) => o.value === value))) {
@@ -151,20 +133,8 @@ export class CltWortuhrRemoteCard extends LitElement {
     }
   }
 
-  private _errorText(err: unknown): string {
-    const e = (err ?? {}) as ServiceError;
-    if (e.translation_key && this.hass?.localize) {
-      const text = this.hass.localize(
-        `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`,
-        e.translation_placeholders,
-      );
-      if (text) return text;
-    }
-    return e.message || t(this.hass, "error_unknown");
-  }
-
   private _showError(err: unknown): void {
-    this._error = this._errorText(err);
+    this._error = errorText(this.hass, err);
     window.clearTimeout(this._errorTimer);
     this._errorTimer = window.setTimeout(() => (this._error = undefined), ERROR_TIMEOUT_MS);
   }

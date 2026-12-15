@@ -6151,6 +6151,40 @@ export function findEntities(hass: HomeAssistant, deviceId: string | undefined):
   return result;
 }
 
+/** Caches findEntities per entity registry object and device. */
+export class EntityCache {
+  private _entities?: HomeAssistant["entities"];
+  private _deviceId?: string;
+  private _result: ClockEntities = { buttons: {} };
+
+  get(hass: HomeAssistant, deviceId: string | undefined): ClockEntities {
+    if (hass.entities !== this._entities || deviceId !== this._deviceId) {
+      this._entities = hass.entities;
+      this._deviceId = deviceId;
+      this._result = findEntities(hass, deviceId);
+    }
+    return this._result;
+  }
+}
+
+/** True when a hass update matters to a card that shows the given entities. */
+export function hassChanged(
+  old: HomeAssistant | undefined,
+  hass: HomeAssistant | undefined,
+  entityIds: Array<string | undefined>,
+): boolean {
+  if (!old || !hass) return true;
+  if (
+    old.entities !== hass.entities ||
+    old.devices !== hass.devices ||
+    old.language !== hass.language ||
+    old.themes !== hass.themes
+  ) {
+    return true;
+  }
+  return entityIds.some((id) => id !== undefined && old.states[id] !== hass.states[id]);
+}
+
 export function firstClockDevice(hass: HomeAssistant): string | undefined {
   return Object.values(hass.entities).find((e) => e.platform === DOMAIN && e.device_id)?.device_id ?? undefined;
 }
@@ -6173,6 +6207,26 @@ export function accentOf(color?: ClockColor): string | undefined {
 
 export function isAvailable(entity?: HassEntity): boolean {
   return !!entity && entity.state !== "unavailable";
+}
+
+interface ServiceError {
+  message?: string;
+  translation_domain?: string;
+  translation_key?: string;
+  translation_placeholders?: Record<string, unknown>;
+}
+
+/** Message for a failed service call: translated exception, raw message, generic text. */
+export function errorText(hass: HomeAssistant | undefined, err: unknown): string {
+  const e = (err ?? {}) as ServiceError;
+  if (e.translation_key && hass?.localize) {
+    const text = hass.localize(
+      `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`,
+      e.translation_placeholders,
+    );
+    if (text) return text;
+  }
+  return e.message || t(hass, "error_unknown");
 }
 
 const TEXT: Record<string, Record<string, string>> = {
@@ -6205,6 +6259,9 @@ const TEXT: Record<string, Record<string, string>> = {
     name: "Name (optional)",
     show_time: "Tasten zum Stellen der Uhrzeit zeigen",
     unchanged: "unverändert",
+    off: "Aus",
+    open_remote: "Fernbedienung öffnen",
+    close: "Schließen",
     error_unknown: "Befehl fehlgeschlagen.",
     color_red: "Rot",
     color_green: "Grün",
@@ -6244,6 +6301,9 @@ const TEXT: Record<string, Record<string, string>> = {
     name: "Name (optional)",
     show_time: "Show time setting keys",
     unchanged: "unchanged",
+    off: "Off",
+    open_remote: "Open remote",
+    close: "Close",
     error_unknown: "Command failed.",
     color_red: "Red",
     color_green: "Green",
@@ -6281,14 +6341,16 @@ import type { CardConfig, HomeAssistant } from "./types";
 import {
   COLORS,
   DOMAIN,
+  EntityCache,
   REGIONS,
   TRANSITIONS,
   type ClockEntities,
   accentOf,
   colorOf,
   deviceName,
-  findEntities,
+  errorText,
   firstClockDevice,
+  hassChanged,
   isAvailable,
   regionLabel,
   t,
@@ -6310,13 +6372,6 @@ interface KeyOptions {
   run: () => void;
 }
 
-interface ServiceError {
-  message?: string;
-  translation_domain?: string;
-  translation_key?: string;
-  translation_placeholders?: Record<string, unknown>;
-}
-
 export class CltWortuhrRemoteCard extends LitElement {
   static properties = {
     hass: { attribute: false },
@@ -6333,7 +6388,7 @@ export class CltWortuhrRemoteCard extends LitElement {
   private _busy: ReadonlySet<string> = new Set();
   private _error?: string;
   private _errorTimer?: number;
-  private _cache?: { entities: HomeAssistant["entities"]; deviceId?: string; result: ClockEntities };
+  private _lookup = new EntityCache();
 
   static getConfigElement(): HTMLElement {
     return document.createElement("clt-wortuhr-card-editor");
@@ -6371,39 +6426,26 @@ export class CltWortuhrRemoteCard extends LitElement {
 
   /** Entities of the configured clock, cached per entity registry and device. */
   private _entities(): ClockEntities {
-    const hass = this.hass!;
-    const deviceId = this._config?.device_id;
-    const cache = this._cache;
-    if (!cache || cache.entities !== hass.entities || cache.deviceId !== deviceId) {
-      this._cache = { entities: hass.entities, deviceId, result: findEntities(hass, deviceId) };
-    }
-    return this._cache!.result;
+    return this._lookup.get(this.hass!, this._config?.device_id);
   }
 
   /** Render only when the config, the card's own state or one of the clock's entities changed. */
   protected shouldUpdate(changed: PropertyValues): boolean {
     if (!changed.has("hass") || changed.size > 1) return true;
-    const old = changed.get("hass") as HomeAssistant | undefined;
-    const hass = this.hass;
-    if (!old || !hass) return true;
-    if (
-      old.entities !== hass.entities ||
-      old.devices !== hass.devices ||
-      old.language !== hass.language ||
-      old.themes !== hass.themes
-    ) {
-      return true;
-    }
+    if (!this.hass) return true;
     const ents = this._entities();
-    return [ents.light, ents.transition, ents.region, ents.ldr].some(
-      (id) => id !== undefined && old.states[id] !== hass.states[id],
-    );
+    return hassChanged(changed.get("hass") as HomeAssistant | undefined, this.hass, [
+      ents.light,
+      ents.transition,
+      ents.region,
+      ents.ldr,
+    ]);
   }
 
   /** The value binding runs before the options exist on first render; set it again afterwards. */
   protected updated(): void {
     const select = this.renderRoot.querySelector<HTMLSelectElement>("select.region");
-    const region = this._cache?.result.region;
+    const region = this.hass ? this._entities().region : undefined;
     if (!select || !region || this._busy.has("region")) return;
     const value = this.hass?.states[region]?.state ?? "";
     if (select.value !== value && (value === "" || [...select.options].some((o) => o.value === value))) {
@@ -6428,20 +6470,8 @@ export class CltWortuhrRemoteCard extends LitElement {
     }
   }
 
-  private _errorText(err: unknown): string {
-    const e = (err ?? {}) as ServiceError;
-    if (e.translation_key && this.hass?.localize) {
-      const text = this.hass.localize(
-        `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`,
-        e.translation_placeholders,
-      );
-      if (text) return text;
-    }
-    return e.message || t(this.hass, "error_unknown");
-  }
-
   private _showError(err: unknown): void {
-    this._error = this._errorText(err);
+    this._error = errorText(this.hass, err);
     window.clearTimeout(this._errorTimer);
     this._errorTimer = window.setTimeout(() => (this._error = undefined), ERROR_TIMEOUT_MS);
   }
@@ -7089,99 +7119,238 @@ git commit -m "Add remote control card"
 **Files:**
 - Create: `frontend/src/tile-card.ts`
 - Modify: `frontend/src/index.ts`
+- Modify: `frontend/src/model.ts`, `frontend/src/remote-card.ts` (`EntityCache`, `hassChanged`, `errorText` und die Texte `off`, `open_remote`, `close` liegen in `model.ts`; die Blöcke in Task 18/19 zeigen den Endstand)
 
 **Step 1: `src/tile-card.ts`**
 
 ```ts
-import { LitElement, css, html, nothing } from "lit";
+import { LitElement, css, html, nothing, type PropertyValues } from "lit";
 import type { CardConfig, HomeAssistant } from "./types";
-import { colorOf, deviceName, findEntities, firstClockDevice, isAvailable, t } from "./model";
+import {
+  EntityCache,
+  accentOf,
+  colorOf,
+  deviceName,
+  errorText,
+  firstClockDevice,
+  hassChanged,
+  isAvailable,
+  t,
+} from "./model";
 import type { CltWortuhrRemoteCard } from "./remote-card";
 
-/** Full-screen overlay that hosts a remote card. Lives in document.body. */
+const ERROR_TIMEOUT_MS = 6000;
+
+/** Theme variables copied onto the dialog, which lives outside the dashboard (view themes). */
+const THEME_VARS = [
+  "--primary-color",
+  "--accent-color",
+  "--primary-text-color",
+  "--secondary-text-color",
+  "--text-primary-color",
+  "--disabled-text-color",
+  "--primary-background-color",
+  "--secondary-background-color",
+  "--card-background-color",
+  "--ha-card-background",
+  "--ha-card-border-radius",
+  "--ha-card-box-shadow",
+  "--ha-card-border-color",
+  "--ha-card-border-width",
+  "--divider-color",
+  "--error-color",
+  "--success-color",
+  "--state-icon-color",
+  "--mdc-dialog-scrim-color",
+  "--paper-font-body1_-_font-family",
+  "--mdc-typography-font-family",
+];
+
+/** Modal dialog with a remote card. Appended to document.body, removes itself on close. */
 export class CltWortuhrDialog extends LitElement {
   static properties = { hass: { attribute: false }, config: { attribute: false } };
   hass?: HomeAssistant;
   config?: CardConfig;
 
-  private _close = () => this.remove();
+  /** Close the dialog and remove it from the page. */
+  close(): void {
+    const dialog = this._dialog;
+    if (dialog?.open) dialog.close();
+    this._finish();
+  }
 
-  private _onKey = (ev: KeyboardEvent) => {
-    if (ev.key === "Escape") this._close();
+  private get _dialog(): HTMLDialogElement | null {
+    return this.renderRoot.querySelector("dialog");
+  }
+
+  /** Runs once: on close() and again, as a no-op, on the native close event. */
+  private _finish = () => {
+    if (!this.isConnected) return;
+    this.remove();
+    this.dispatchEvent(new Event("closed"));
   };
 
-  connectedCallback(): void {
-    super.connectedCallback();
-    window.addEventListener("keydown", this._onKey);
+  private _onCancel = (ev: Event) => {
+    ev.preventDefault();
+    this.close();
+  };
+
+  /** A click on the dialog element itself is a click on the backdrop. */
+  private _onClick = (ev: MouseEvent) => {
+    if (ev.target === this._dialog) this.close();
+  };
+
+  protected firstUpdated(): void {
+    const dialog = this._dialog!;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
   }
 
-  disconnectedCallback(): void {
-    window.removeEventListener("keydown", this._onKey);
-    super.disconnectedCallback();
-  }
-
-  protected updated(): void {
-    const card = this.renderRoot.querySelector("clt-wortuhr-remote-card") as CltWortuhrRemoteCard | null;
-    if (card && this.config) {
-      card.setConfig({ ...this.config, type: "custom:clt-wortuhr-remote-card" });
-      card.hass = this.hass;
+  protected updated(changed: PropertyValues): void {
+    if (changed.has("config") && this.config) {
+      const card = this.renderRoot.querySelector("clt-wortuhr-remote-card") as CltWortuhrRemoteCard | null;
+      card?.setConfig({ ...this.config, type: "custom:clt-wortuhr-remote-card" });
     }
   }
 
   protected render() {
+    const name = this.config?.name || (this.hass ? deviceName(this.hass, this.config?.device_id) : "");
     return html`
-      <div class="backdrop" @click=${this._close}></div>
-      <div class="sheet" role="dialog" aria-modal="true">
-        <button class="close" @click=${this._close} aria-label="close"><ha-icon icon="mdi:close"></ha-icon></button>
-        <clt-wortuhr-remote-card></clt-wortuhr-remote-card>
-      </div>
+      <dialog aria-label=${name} @cancel=${this._onCancel} @close=${this._finish} @click=${this._onClick}>
+        <div class="sheet">
+          <div class="bar">
+            <button class="close" autofocus aria-label=${t(this.hass, "close")} @click=${() => this.close()}>
+              <ha-icon icon="mdi:close"></ha-icon>
+            </button>
+          </div>
+          <clt-wortuhr-remote-card .hass=${this.hass}></clt-wortuhr-remote-card>
+        </div>
+      </dialog>
     `;
   }
 
   static styles = css`
     :host {
-      position: fixed;
-      inset: 0;
-      z-index: 9;
-      display: grid;
-      place-items: center;
+      display: contents;
+      --clt-ease: cubic-bezier(0.16, 1, 0.3, 1);
     }
-    .backdrop {
-      position: absolute;
-      inset: 0;
-      background: rgba(0, 0, 0, 0.5);
+    dialog {
+      width: min(440px, calc(100vw - 32px));
+      max-width: none;
+      max-height: calc(100dvh - 32px);
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: var(--primary-text-color);
+      overflow: auto;
+      overscroll-behavior: contain;
+    }
+    dialog::backdrop {
+      background: var(--mdc-dialog-scrim-color, rgb(16 16 20 / 0.5));
     }
     .sheet {
-      position: relative;
-      width: min(440px, calc(100vw - 24px));
-      max-height: calc(100vh - 24px);
-      overflow: auto;
-      animation: rise 160ms ease-out;
+      display: grid;
+      gap: 8px;
+      animation: clt-rise 200ms var(--clt-ease);
+    }
+    .bar {
+      display: grid;
+      justify-content: end;
     }
     .close {
-      position: absolute;
-      top: 8px;
-      right: 44px;
-      z-index: 1;
-      background: none;
+      display: grid;
+      place-items: center;
+      width: 44px;
+      height: 44px;
       border: none;
-      color: inherit;
+      border-radius: 50%;
+      background-color: var(--card-background-color);
+      color: var(--primary-text-color);
+      box-shadow: inset 0 0 0 1px var(--divider-color);
       cursor: pointer;
+      transition:
+        transform 200ms var(--clt-ease),
+        background-color 200ms var(--clt-ease);
     }
-    @keyframes rise {
+    @media (hover: hover) {
+      .close:hover {
+        background-color: color-mix(in srgb, var(--primary-text-color) 6%, var(--card-background-color));
+      }
+    }
+    .close:active {
+      transform: scale(0.97);
+    }
+    .close:focus-visible {
+      outline: 2px solid var(--primary-color);
+      outline-offset: 2px;
+    }
+    @keyframes clt-rise {
       from {
-        transform: translateY(12px);
+        transform: translateY(16px);
         opacity: 0;
+      }
+    }
+    @media (max-width: 600px) {
+      dialog {
+        width: 100vw;
+        max-height: 90dvh;
+        margin: auto 0 0;
+      }
+      .bar {
+        padding: 0 8px;
+      }
+      clt-wortuhr-remote-card {
+        --ha-card-border-radius: 16px 16px 0 0;
+      }
+      @keyframes clt-rise {
+        from {
+          transform: translateY(32px);
+          opacity: 0;
+        }
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .sheet {
+        animation: none;
+      }
+      .close {
+        transition: none;
+      }
+      .close:active {
+        transform: none;
       }
     }
   `;
 }
 
+/** Compact tile: name, state and a power key. Tapping the tile opens the remote in a dialog. */
 export class CltWortuhrTileCard extends LitElement {
-  static properties = { hass: { attribute: false }, _config: { state: true } };
-  hass?: HomeAssistant;
+  static properties = {
+    hass: { attribute: false, noAccessor: true },
+    _config: { state: true },
+    _busy: { state: true },
+    _error: { state: true },
+  };
+
+  private _hass?: HomeAssistant;
   private _config?: CardConfig;
+  private _busy = false;
+  private _error?: string;
+  private _errorTimer?: number;
   private _dialog?: CltWortuhrDialog;
+  private _lookup = new EntityCache();
+
+  /** Forwarded to an open dialog even when the tile itself skips the render. */
+  get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  set hass(hass: HomeAssistant | undefined) {
+    const old = this._hass;
+    this._hass = hass;
+    if (this._dialog) this._dialog.hass = hass;
+    this.requestUpdate("hass", old);
+  }
 
   static getConfigElement(): HTMLElement {
     return document.createElement("clt-wortuhr-card-editor");
@@ -7192,7 +7361,16 @@ export class CltWortuhrTileCard extends LitElement {
   }
 
   setConfig(config: CardConfig): void {
+    if (!config || typeof config !== "object") throw new Error("Invalid configuration");
+    if (config.device_id !== undefined && typeof config.device_id !== "string") {
+      throw new Error("device_id must be a string");
+    }
+    if (config.name !== undefined && typeof config.name !== "string") throw new Error("name must be a string");
+    if (config.show_time !== undefined && typeof config.show_time !== "boolean") {
+      throw new Error("show_time must be true or false");
+    }
     this._config = { show_time: true, ...config };
+    if (this._dialog) this._dialog.config = this._config;
   }
 
   getCardSize(): number {
@@ -7203,126 +7381,266 @@ export class CltWortuhrTileCard extends LitElement {
     return { columns: 6, min_columns: 4, rows: 1, min_rows: 1 };
   }
 
-  protected updated(): void {
-    if (this._dialog?.isConnected) this._dialog.hass = this.hass;
-  }
-
   disconnectedCallback(): void {
-    this._dialog?.remove();
+    this._dialog?.close();
+    this._dialog = undefined;
+    window.clearTimeout(this._errorTimer);
+    this._error = undefined;
     super.disconnectedCallback();
   }
 
+  protected shouldUpdate(changed: PropertyValues): boolean {
+    if (!changed.has("hass") || changed.size > 1) return true;
+    if (!this._hass) return true;
+    const light = this._lookup.get(this._hass, this._config?.device_id).light;
+    return hassChanged(changed.get("hass") as HomeAssistant | undefined, this._hass, [light]);
+  }
+
   private _open(): void {
+    if (this._dialog || !this._config) return;
     const dialog = document.createElement("clt-wortuhr-dialog") as CltWortuhrDialog;
-    dialog.hass = this.hass;
+    const computed = getComputedStyle(this);
+    for (const name of THEME_VARS) {
+      const value = computed.getPropertyValue(name);
+      if (value) dialog.style.setProperty(name, value);
+    }
+    dialog.hass = this._hass;
     dialog.config = this._config;
-    document.body.appendChild(dialog);
+    dialog.addEventListener("closed", () => {
+      this._dialog = undefined;
+      if (this.isConnected) this.renderRoot.querySelector<HTMLElement>("button.open")?.focus();
+    });
     this._dialog = dialog;
+    document.body.appendChild(dialog);
+  }
+
+  private async _toggle(lightId: string, on: boolean): Promise<void> {
+    if (!this._hass || this._busy) return;
+    this._busy = true;
+    try {
+      await this._hass.callService("light", on ? "turn_off" : "turn_on", { entity_id: lightId }, undefined, false);
+    } catch (err) {
+      this._error = errorText(this._hass, err);
+      window.clearTimeout(this._errorTimer);
+      this._errorTimer = window.setTimeout(() => (this._error = undefined), ERROR_TIMEOUT_MS);
+    } finally {
+      this._busy = false;
+    }
+  }
+
+  private _empty(text: string) {
+    return html`<ha-card>
+      <div class="tile empty">
+        <span class="icon"><ha-icon icon="mdi:clock-digital"></ha-icon></span>
+        <span class="secondary">${text}</span>
+      </div>
+    </ha-card>`;
   }
 
   protected render() {
-    if (!this.hass || !this._config) return nothing;
-    if (!this._config.device_id) {
-      return html`<ha-card><div class="row">${t(this.hass, "choose_device")}</div></ha-card>`;
-    }
-    const ents = findEntities(this.hass, this._config.device_id);
-    const light = ents.light ? this.hass.states[ents.light] : undefined;
-    const on = light?.state === "on";
+    const hass = this._hass;
+    if (!hass || !this._config) return nothing;
+    if (!this._config.device_id) return this._empty(t(hass, "choose_device"));
+    const lightId = this._lookup.get(hass, this._config.device_id).light;
+    if (!lightId) return this._empty(t(hass, "no_entities"));
+    const light = hass.states[lightId];
     const available = isAvailable(light);
-    const color = colorOf(light);
-    const transition = ents.transition ? this.hass.states[ents.transition]?.state : "";
+    const on = light?.state === "on";
+    const accent = accentOf(colorOf(light));
     const level = light?.attributes.brightness_level;
     const steps = light?.attributes.brightness_steps ?? 10;
-    const name = this._config.name || deviceName(this.hass, this._config.device_id);
+    const assumed = available && !!light?.attributes.assumed_state;
+    const name = this._config.name || deviceName(hass, this._config.device_id);
     const secondary = available
-      ? [transition ? transition[0].toUpperCase() + transition.slice(1) : "", level ? `${level}/${steps}` : ""]
+      ? [t(hass, on ? "on" : "off"), level ? `${level}/${steps}` : "", assumed ? t(hass, "assumed") : ""]
           .filter(Boolean)
           .join(" · ")
-      : t(this.hass, "unavailable");
+      : t(hass, "unavailable");
 
     return html`
       <ha-card>
-        <div class="row" @click=${this._open}>
-          <span class="icon ${on ? "on" : ""}" style=${on && color ? `background:${color.css}` : ""}>
-            <ha-icon icon="mdi:clock-digital"></ha-icon>
-          </span>
-          <span class="text">
-            <span class="primary">${name}</span>
-            <span class="secondary">${secondary}</span>
-          </span>
+        <div class="tile" style=${accent ? `--clt-accent:${accent}` : ""}>
           <button
-            class="power ${on ? "on" : ""}"
+            class="open"
+            aria-haspopup="dialog"
+            aria-label="${name}: ${t(hass, "open_remote")}"
+            @click=${this._open}
+          >
+            <span class="icon ${on && available ? "on" : ""}"><ha-icon icon="mdi:clock-digital"></ha-icon></span>
+            <span class="text">
+              <span class="primary">${name}</span>
+              <span class="secondary ${this._error ? "error" : ""}">${this._error ?? secondary}</span>
+            </span>
+          </button>
+          <button
+            class="power ${on ? "on" : ""} ${this._busy ? "busy" : ""}"
             ?disabled=${!available}
-            @click=${(ev: Event) => {
-              ev.stopPropagation();
-              if (ents.light) this.hass!.callService("light", on ? "turn_off" : "turn_on", { entity_id: ents.light });
-            }}
+            aria-disabled=${this._busy ? "true" : "false"}
+            aria-label=${t(hass, "power")}
+            aria-pressed=${on ? "true" : "false"}
+            @click=${() => this._toggle(lightId, on)}
           >
             <ha-icon icon="mdi:power"></ha-icon>
           </button>
+          <span class="sr-only" role="status" aria-live="polite">${this._error ?? ""}</span>
         </div>
       </ha-card>
     `;
   }
 
   static styles = css`
+    :host {
+      --clt-accent: var(--primary-color);
+      --clt-ease: cubic-bezier(0.16, 1, 0.3, 1);
+      --clt-hover: color-mix(in srgb, var(--primary-text-color) 6%, var(--card-background-color));
+    }
     ha-card {
       height: 100%;
+      overflow: hidden;
     }
-    .row {
-      display: flex;
+    .tile {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
       align-items: center;
-      gap: 12px;
-      padding: 10px 12px;
-      cursor: pointer;
+      gap: 8px;
       height: 100%;
+      padding: 0 8px 0 0;
       box-sizing: border-box;
     }
+    .tile.empty {
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 12px;
+      padding: 8px 12px;
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    button {
+      font: inherit;
+      color: inherit;
+      border: none;
+      cursor: pointer;
+    }
+    .open {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: center;
+      gap: 12px;
+      height: 100%;
+      min-height: 56px;
+      padding: 8px 0 8px 12px;
+      background-color: transparent;
+      text-align: start;
+      border-radius: var(--ha-card-border-radius, 12px);
+      transition:
+        transform 200ms var(--clt-ease),
+        background-color 200ms var(--clt-ease);
+    }
     .icon {
+      display: grid;
+      place-items: center;
       width: 40px;
       height: 40px;
       border-radius: 50%;
-      display: grid;
-      place-items: center;
-      background: var(--secondary-background-color);
-      color: var(--secondary-text-color);
-      flex: none;
+      background-color: var(--secondary-background-color);
+      color: var(--state-icon-color);
+      transition: background-color 200ms var(--clt-ease);
     }
     .icon.on {
-      color: rgba(0, 0, 0, 0.7);
+      background-color: color-mix(in srgb, var(--clt-accent) 28%, var(--card-background-color));
+      color: var(--primary-text-color);
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--clt-accent) 60%, transparent);
     }
     .text {
-      display: flex;
-      flex-direction: column;
+      display: grid;
       min-width: 0;
-      flex: 1;
+    }
+    .primary,
+    .secondary {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .primary {
       font-weight: 500;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      color: var(--primary-text-color);
     }
     .secondary {
       font-size: 0.85em;
       color: var(--secondary-text-color);
     }
+    .secondary.error {
+      color: var(--error-color);
+    }
     .power {
-      width: 40px;
-      height: 40px;
+      display: grid;
+      place-items: center;
+      width: 44px;
+      height: 44px;
       border-radius: 50%;
-      border: none;
-      cursor: pointer;
-      background: var(--secondary-background-color);
+      background-color: var(--secondary-background-color);
       color: var(--secondary-text-color);
+      transition:
+        transform 200ms var(--clt-ease),
+        opacity 200ms var(--clt-ease),
+        background-color 200ms var(--clt-ease);
     }
     .power.on {
-      background: var(--primary-color);
-      color: var(--text-primary-color, #fff);
+      background-color: color-mix(in srgb, var(--clt-accent) 28%, var(--card-background-color));
+      color: var(--primary-text-color);
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--clt-accent) 60%, transparent);
     }
     .power:disabled {
       opacity: 0.4;
-      cursor: default;
+      cursor: not-allowed;
+    }
+    .power[aria-disabled="true"] {
+      cursor: progress;
+    }
+    @media (hover: hover) {
+      .open:hover {
+        background-color: var(--clt-hover);
+      }
+      .power:not(:disabled):not([aria-disabled="true"]):hover {
+        opacity: 0.85;
+      }
+    }
+    .open:active,
+    .power:not(:disabled):active {
+      transform: scale(0.97);
+    }
+    .open:focus-visible,
+    .power:focus-visible {
+      outline: 2px solid var(--clt-accent, var(--primary-color));
+      outline-offset: -2px;
+    }
+    .busy {
+      animation: clt-busy 800ms ease-in-out infinite;
+    }
+    @keyframes clt-busy {
+      50% {
+        opacity: 0.45;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .open,
+      .icon,
+      .power {
+        transition: none;
+      }
+      .open:active,
+      .power:active {
+        transform: none;
+      }
+      .busy {
+        animation: none;
+        opacity: 0.6;
+      }
     }
   `;
 }

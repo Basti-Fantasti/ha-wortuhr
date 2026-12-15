@@ -59,6 +59,40 @@ export function findEntities(hass: HomeAssistant, deviceId: string | undefined):
   return result;
 }
 
+/** Caches findEntities per entity registry object and device. */
+export class EntityCache {
+  private _entities?: HomeAssistant["entities"];
+  private _deviceId?: string;
+  private _result: ClockEntities = { buttons: {} };
+
+  get(hass: HomeAssistant, deviceId: string | undefined): ClockEntities {
+    if (hass.entities !== this._entities || deviceId !== this._deviceId) {
+      this._entities = hass.entities;
+      this._deviceId = deviceId;
+      this._result = findEntities(hass, deviceId);
+    }
+    return this._result;
+  }
+}
+
+/** True when a hass update matters to a card that shows the given entities. */
+export function hassChanged(
+  old: HomeAssistant | undefined,
+  hass: HomeAssistant | undefined,
+  entityIds: Array<string | undefined>,
+): boolean {
+  if (!old || !hass) return true;
+  if (
+    old.entities !== hass.entities ||
+    old.devices !== hass.devices ||
+    old.language !== hass.language ||
+    old.themes !== hass.themes
+  ) {
+    return true;
+  }
+  return entityIds.some((id) => id !== undefined && old.states[id] !== hass.states[id]);
+}
+
 export function firstClockDevice(hass: HomeAssistant): string | undefined {
   return Object.values(hass.entities).find((e) => e.platform === DOMAIN && e.device_id)?.device_id ?? undefined;
 }
@@ -81,6 +115,26 @@ export function accentOf(color?: ClockColor): string | undefined {
 
 export function isAvailable(entity?: HassEntity): boolean {
   return !!entity && entity.state !== "unavailable";
+}
+
+interface ServiceError {
+  message?: string;
+  translation_domain?: string;
+  translation_key?: string;
+  translation_placeholders?: Record<string, unknown>;
+}
+
+/** Message for a failed service call: translated exception, raw message, generic text. */
+export function errorText(hass: HomeAssistant | undefined, err: unknown): string {
+  const e = (err ?? {}) as ServiceError;
+  if (e.translation_key && hass?.localize) {
+    const text = hass.localize(
+      `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`,
+      e.translation_placeholders,
+    );
+    if (text) return text;
+  }
+  return e.message || t(hass, "error_unknown");
 }
 
 const TEXT: Record<string, Record<string, string>> = {
@@ -113,6 +167,9 @@ const TEXT: Record<string, Record<string, string>> = {
     name: "Name (optional)",
     show_time: "Tasten zum Stellen der Uhrzeit zeigen",
     unchanged: "unverändert",
+    off: "Aus",
+    open_remote: "Fernbedienung öffnen",
+    close: "Schließen",
     error_unknown: "Befehl fehlgeschlagen.",
     color_red: "Rot",
     color_green: "Grün",
@@ -152,6 +209,9 @@ const TEXT: Record<string, Record<string, string>> = {
     name: "Name (optional)",
     show_time: "Show time setting keys",
     unchanged: "unchanged",
+    off: "Off",
+    open_remote: "Open remote",
+    close: "Close",
     error_unknown: "Command failed.",
     color_red: "Red",
     color_green: "Green",
