@@ -2586,6 +2586,7 @@ def entity_id_for(hass: HomeAssistant, platform: str, key: str) -> str:
 - Create: `custom_components/clt_wortuhr/coordinator.py`
 - Create: `custom_components/clt_wortuhr/entity.py`
 - Modify: `custom_components/clt_wortuhr/__init__.py`
+- Create (Platzhalter): `button.py`, `light.py`, `select.py`, `switch.py`, `config_flow.py`
 - Test: `tests/ha/test_init.py`
 
 **Step 1: Failing Test schreiben**
@@ -2593,6 +2594,7 @@ def entity_id_for(hass: HomeAssistant, platform: str, key: str) -> str:
 ```python
 """Tests for setup, unload and state persistence."""
 
+from typing import Any
 from unittest.mock import patch
 
 from homeassistant.config_entries import ConfigEntryState
@@ -2705,6 +2707,31 @@ async def test_not_ready_without_adapter(hass: HomeAssistant, fake_clients: list
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.SETUP_RETRY
+
+
+async def test_state_is_saved_on_unload(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, hass_storage: dict[str, Any]
+) -> None:
+    await setup_entry.runtime_data.async_send([Command.POWER])
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    assert hass_storage[f"{DOMAIN}.{setup_entry.entry_id}"]["data"]["power"] is False
+
+
+async def test_stored_state_wins_over_entry_data(
+    hass: HomeAssistant, fake_clients: list[FakeClient], hass_storage: dict[str, Any]
+) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, title=NAME, data={"address": ADDRESS})
+    entry.add_to_hass(hass)
+    hass_storage[f"{DOMAIN}.{entry.entry_id}"] = {
+        "version": 1,
+        "key": f"{DOMAIN}.{entry.entry_id}",
+        "data": {"power": False, "ldr": True, "region": "CH", "level": 4},
+    }
+    with patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    state = entry.runtime_data.state
+    assert (state.power, state.ldr, state.region, state.level) == (False, True, "CH", 4)
 ```
 
 **Step 2: Test laufen lassen**
@@ -3032,6 +3059,24 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddC
 
 Hinweis: `AddConfigEntryEntitiesCallback` gibt es seit HA 2025.2. Meldet der Import einen Fehler,
 `AddEntitiesCallback` verwenden und `hacs.json` → `homeassistant` entsprechend setzen.
+
+Das Manifest hat `"config_flow": true`. Home Assistant importiert beim Einrichten jedes Eintrags
+die Plattform `config_flow` und bricht sonst mit `SETUP_ERROR` ("Import error") ab. Bis Task 16
+steht deshalb ein Platzhalter in `config_flow.py`:
+
+```python
+"""Placeholder, filled in a later task."""
+
+from homeassistant.config_entries import ConfigFlow
+
+from .const import DOMAIN
+
+
+class CltConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Config flow for CLT clocks."""
+
+    VERSION = 1
+```
 
 **Step 6: Tests laufen lassen**
 
