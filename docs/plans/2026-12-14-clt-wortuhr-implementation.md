@@ -8068,19 +8068,30 @@ git commit -m "Add HACS metadata and README"
 
 ```yaml
 name: Validate
+
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   hassfest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: home-assistant/actions/hassfest@master
+
   hacs:
     runs-on: ubuntu-latest
     steps:
-      - uses: hacs/action@main
+      - uses: hacs/action@22.5.0
         with:
           category: integration
 ```
@@ -8089,16 +8100,29 @@ jobs:
 
 ```yaml
 name: Tests
+
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   pytest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked --group dev
       - run: uv run pytest -q
 ```
 
@@ -8106,9 +8130,19 @@ jobs:
 
 ```yaml
 name: Frontend
+
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -8116,17 +8150,17 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run lint
       - run: npm run build
       - name: Bundle is up to date
-        run: git diff --exit-code ../custom_components/clt_wortuhr/www/
+        run: git diff --exit-code -- ../custom_components/clt_wortuhr/www/
 ```
 
 **Step 4: Commit und Push, Ergebnis prüfen**
@@ -8139,9 +8173,12 @@ git push
 
 Run: `gh run list --limit 5`
 Expected: alle drei Workflows grün. Meldet hassfest Fehler (z. B. Schlüsselreihenfolge im Manifest,
-fehlende Übersetzungen), beheben und erneut pushen. Das Repository ist privat: die HACS-Action kann
-dort an Prüfungen scheitern, die nur öffentliche Repos betreffen (Beschreibung, Topics). Das ist bis zu
-einer Veröffentlichung tolerierbar und wird in der Abschlussmeldung erwähnt.
+fehlende Übersetzungen), beheben und erneut pushen. Die HACS-Action prüft auch Repository-Einstellungen
+und Dateien außerhalb des Codes (Beschreibung, Topics, Lizenz, Brand-Assets). Diese Prüfungen bleiben
+rot, bis der Repository-Inhaber sie setzt; sie werden in der Abschlussmeldung aufgeführt.
+
+Hinweise zu den Workflows: `setup-uv` hat keinen gleitenden Major-Tag, daher die volle Version.
+Das Bundle ist unter Node 22 und 24 (Linux) byte-identisch zum unter Windows mit Node 26 gebauten.
 
 ---
 
