@@ -262,6 +262,9 @@ sind fest. Umsetzung nach dem ui-taste-skill.
 | Kein Adapter | `ConfigEntryNotReady` |
 | Andere App hält die Verbindung | wie nicht erreichbar, einmaliger Log-Hinweis |
 
+Mit `keep_connected` ist die Entität während eines Reconnects `unavailable`, und Home Assistant
+lehnt Dienstaufrufe an sie in dieser Zeit ab.
+
 Tests mit `pytest` und `pytest-homeassistant-custom-component`, ausgeführt mit `uv`:
 
 - `protocol.py`: Codetabelle, Kodierung, HS auf Farbe, Helligkeit auf Stufe, Regionen.

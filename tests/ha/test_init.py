@@ -1,18 +1,20 @@
 """Tests for setup, unload and state persistence."""
 
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.clt_wortuhr.const import DOMAIN
 from custom_components.clt_wortuhr.protocol import Command
 
-from .conftest import ADDRESS, NAME, FakeClient
+from .conftest import ADDRESS, NAME, FakeClient, wait_until_held
 
 
 async def test_setup_and_unload(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
@@ -138,3 +140,54 @@ async def test_stored_state_wins_over_entry_data(
         await hass.async_block_till_done()
     state = entry.runtime_data.state
     assert (state.power, state.ldr, state.region, state.level) == (False, True, "CH", 4)
+
+
+async def test_client_stopped_when_setup_fails_after_start(
+    hass: HomeAssistant, fake_clients: list[FakeClient]
+) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, title=NAME, data={"address": ADDRESS})
+    entry.add_to_hass(hass)
+    with (
+        patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1),
+        patch.object(
+            hass.config_entries, "async_forward_entry_setups", side_effect=RuntimeError("boom")
+        ),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert fake_clients[0].stopped is True
+
+
+async def test_nothing_is_saved_after_unload(
+    hass: HomeAssistant,
+    setup_entry: MockConfigEntry,
+    fake_clients: list[FakeClient],
+    hass_storage: dict[str, Any],
+) -> None:
+    device = setup_entry.runtime_data
+    fake_clients[0].hold_after = 2  # one showing press, one advancing press: DE -> DE_SW
+    task = hass.async_create_task(device.async_set_region("CH"))
+    await wait_until_held(fake_clients[0])
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    with pytest.raises(HomeAssistantError):
+        await task
+    key = f"{DOMAIN}.{setup_entry.entry_id}"
+    # The correction of the cut-off sequence is part of the final save ...
+    assert hass_storage[key]["data"]["region"] == "DE_SW"
+    # ... and nothing changes the file afterwards.
+    device.set_assumed(power=False)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=60))
+    await hass.async_block_till_done()
+    assert hass_storage[key]["data"]["power"] is True
+
+
+async def test_remove_entry_deletes_stored_state(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, hass_storage: dict[str, Any]
+) -> None:
+    key = f"{DOMAIN}.{setup_entry.entry_id}"
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    assert key in hass_storage
+    await hass.config_entries.async_remove(setup_entry.entry_id)
+    await hass.async_block_till_done()
+    assert key not in hass_storage

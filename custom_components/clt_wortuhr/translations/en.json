@@ -103,6 +103,7 @@
     }
   },
   "exceptions": {
+    "clock_off": { "message": "{name} is off. Switch it on first." },
     "send_failed": { "message": "Could not send to {name}: {error}" },
     "unknown_device": { "message": "Device {device_id} is not a set-up CLT clock." }
   },

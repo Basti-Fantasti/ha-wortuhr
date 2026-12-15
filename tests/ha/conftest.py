@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from unittest.mock import patch
@@ -61,13 +62,34 @@ def make_service_info(address: str = ADDRESS, name: str = NAME) -> BluetoothServ
 class FakeClient:
     """Replaces CltClient in HA tests and records sent commands."""
 
-    def __init__(self, name, device_provider, *, on_sent: Callable[[Command], None], **_: object) -> None:
+    def __init__(
+        self,
+        name,
+        device_provider,
+        *,
+        command_delay: float,
+        keep_connected: bool,
+        on_sent: Callable[[Command], None],
+        **_: object,
+    ) -> None:
+        self.device_provider = device_provider
+        self.command_delay = command_delay
+        self.keep_connected = keep_connected
         self.sent: list[Command] = []
         self.on_sent = on_sent
         self.connected = True
+        self.stopped = False
+        self.pokes = 0
         # Fail the next send once after this many commands (None: never). A value
         # equal to the number of commands fails after the last one.
         self.fail_after: int | None = None
+        # Let the next send return False (replaced by a newer job with the same
+        # key) after this many commands.
+        self.supersede_after: int | None = None
+        # Pause the next send before the command with this index until
+        # release() or stop() is called.
+        self.hold_after: int | None = None
+        self._held: list[tuple[asyncio.Future[None], int]] = []
         self.calls: list[tuple[list[Command], str | None, bool]] = []
         self.history: deque[tuple[float, str]] = deque(maxlen=20)
         self._listeners: list[Callable[[bool], None]] = []
@@ -76,10 +98,12 @@ class FakeClient:
         return None
 
     async def stop(self) -> None:
-        return None
+        """Like CltClient.stop: pending sends fail with the number already sent."""
+        self.stopped = True
+        self._fail_held("client stopped")
 
     def poke(self) -> None:
-        return None
+        self.pokes += 1
 
     def add_listener(self, listener: Callable[[bool], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -90,14 +114,40 @@ class FakeClient:
         for listener in list(self._listeners):
             listener(connected)
 
+    def release(self, *, fail: bool = False) -> None:
+        """Continue (or fail) the send that hold_after paused."""
+        if fail:
+            self._fail_held("link lost")
+            return
+        held, self._held = self._held, []
+        for future, _index in held:
+            future.set_result(None)
+
+    def _fail_held(self, message: str) -> None:
+        held, self._held = self._held, []
+        for future, index in held:
+            future.set_exception(CltConnectionError(message, sent=index))
+
     async def send(
         self, commands: Sequence[Command], *, key: str | None = None, sequence: bool = False
     ) -> bool:
+        if self.stopped:
+            raise CltConnectionError("client stopped")
+        if sequence and key is not None:
+            raise ValueError("a sequence job cannot have a key")
         self.calls.append((list(commands), key, sequence))
         limit, self.fail_after = self.fail_after, None
+        supersede, self.supersede_after = self.supersede_after, None
+        hold, self.hold_after = self.hold_after, None
         for index, command in enumerate(commands):
+            if hold is not None and index == hold:
+                future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                self._held.append((future, index))
+                await future
             if limit is not None and index >= limit:
                 raise CltConnectionError("link lost", sent=index)
+            if supersede is not None and index >= supersede:
+                return False
             self.sent.append(command)
             self.on_sent(command)
         if limit is not None:
@@ -153,3 +203,12 @@ def entity_id_for(hass: HomeAssistant, platform: str, key: str) -> str:
     entity_id = er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{ADDRESS}_{key}")
     assert entity_id is not None, f"{platform} {key} not registered"
     return entity_id
+
+
+async def wait_until_held(client: FakeClient) -> None:
+    """Let the event loop run until a send paused at hold_after."""
+    for _ in range(50):
+        if client._held:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("send was not held")

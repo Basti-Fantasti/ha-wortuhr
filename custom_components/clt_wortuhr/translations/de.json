@@ -103,6 +103,7 @@
     }
   },
   "exceptions": {
+    "clock_off": { "message": "{name} ist ausgeschaltet. Bitte zuerst einschalten." },
     "send_failed": { "message": "Senden an {name} fehlgeschlagen: {error}" },
     "unknown_device": { "message": "Gerät {device_id} ist keine eingerichtete CLT-Uhr." }
   },

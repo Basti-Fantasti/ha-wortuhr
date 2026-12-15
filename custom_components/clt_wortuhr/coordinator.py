@@ -8,11 +8,13 @@ from dataclasses import replace
 import logging
 from typing import Any
 
+from bleak.backends.device import BLEDevice
+
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.storage import Store
 
 from .client import CltClient, CltConnectionError
@@ -38,6 +40,11 @@ STORAGE_VERSION = 1
 SAVE_DELAY = 5
 
 
+def storage_key(entry_id: str) -> str:
+    """Storage key of the assumed state of one config entry."""
+    return f"{DOMAIN}.{entry_id}"
+
+
 class CltDevice:
     """Everything Home Assistant knows about one clock."""
 
@@ -54,7 +61,11 @@ class CltDevice:
             ldr=entry.data.get(CONF_INITIAL_LDR, False),
             region=entry.data.get(CONF_INITIAL_REGION, DEFAULT_INITIAL_REGION),
         )
-        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, storage_key(entry.entry_id))
+        # Set once the final state was saved on unload: later changes stay in memory.
+        self._stopped = False
+        # Whether the clock was advertising when last checked (on-demand availability).
+        self._present = False
         self._listeners: list[Callable[[], None]] = []
         # LDR and REGION sequences are planned from the assumed state, so they
         # must not overlap: a second plan would start from a stale value.
@@ -75,6 +86,10 @@ class CltDevice:
             self.state = ClockState.from_dict(stored)
         self.client.add_listener(lambda _connected: self._notify())
         await self.client.start()
+        # Stops the client if the setup fails later on. stop() is idempotent, so
+        # the regular unload path may stop it first.
+        self.entry.async_on_unload(self.client.stop)
+        self._present = bluetooth.async_address_present(self.hass, self.address, connectable=True)
         self.entry.async_on_unload(
             bluetooth.async_register_callback(
                 self.hass,
@@ -83,10 +98,19 @@ class CltDevice:
                 bluetooth.BluetoothScanningMode.ACTIVE,
             )
         )
+        self.entry.async_on_unload(
+            bluetooth.async_track_unavailable(
+                self.hass, self._on_unavailable, self.address, connectable=True
+            )
+        )
 
     async def async_stop(self) -> None:
         """Stop the client and flush the state to disk."""
         await self.client.stop()
+        # Let the callers of failed jobs run their state corrections, so that
+        # they are part of the final save.
+        await asyncio.sleep(0)
+        self._stopped = True
         await self._store.async_save(self.state.to_dict())
 
     # ---------------------------------------------------------------- public
@@ -138,37 +162,60 @@ class CltDevice:
         locked sequence job without a key: a later brightness change may replace the
         DARKER/BRIGHTER run, but must never cut the LDR double press in half.
         """
+        self._ensure_on()
+        # Validate the level before anything is pressed.
+        commands = plan_level(level=level, steps=self.steps)
         await self.async_set_ldr(False)
+        # From here to the point where client.send queues the brightness job
+        # there is no await: no other LDR job can be queued in between, so the
+        # clock is still on manual brightness when the job runs.
         self._set_state(replace(self.state, level=None))
-        if await self.async_send(plan_level(level=level, steps=self.steps), key="brightness"):
-            self._set_state(replace(self.state, level=level))
+        if await self.async_send(commands, key="brightness"):
+            # The clock may have been switched off, or to the light sensor, while
+            # the job ran. Then the level is unknown.
+            known = self.state.power and not self.state.ldr
+            self._set_state(replace(self.state, level=level if known else None))
 
     async def async_set_ldr(self, target: bool) -> None:
         """Switch the light sensor to automatic (True) or manual (False)."""
         async with self._sequence_lock:
+            self._ensure_on()
 
             def failed(err: CltConnectionError) -> None:
-                # The second press is the one that switches.
-                if err.sent >= 2:
+                # The second press is the one that switches. A clock switched off
+                # in the meantime ignored the presses.
+                if err.sent >= 2 and self.state.power:
                     self._set_state(replace(self.state, ldr=not self.state.ldr))
 
-            if await self.async_send(
-                plan_ldr(current=self.state.ldr, target=target), sequence=True, on_failure=failed
+            if (
+                await self.async_send(
+                    plan_ldr(current=self.state.ldr, target=target), sequence=True, on_failure=failed
+                )
+                and self.state.power
             ):
                 self._set_state(replace(self.state, ldr=target))
 
     async def async_set_region(self, target: str) -> None:
         """Move the REGION setting to target, one of protocol.REGIONS."""
         async with self._sequence_lock:
+            self._ensure_on()
 
             def failed(err: CltConnectionError) -> None:
                 # The first press only shows the region, each further one advances it.
+                # A clock switched off in the meantime ignored the presses.
+                if not self.state.power:
+                    return
                 advanced = max(0, err.sent - 1)
                 index = (REGIONS.index(self.state.region) + advanced) % len(REGIONS)
                 self._set_state(replace(self.state, region=REGIONS[index]))
 
-            if await self.async_send(
-                plan_region(current=self.state.region, target=target), sequence=True, on_failure=failed
+            if (
+                await self.async_send(
+                    plan_region(current=self.state.region, target=target),
+                    sequence=True,
+                    on_failure=failed,
+                )
+                and self.state.power
             ):
                 self._set_state(replace(self.state, region=target))
 
@@ -179,7 +226,16 @@ class CltDevice:
 
     # -------------------------------------------------------------- internal
 
-    def _ble_device(self):
+    def _ensure_on(self) -> None:
+        """Refuse settings while the clock is off: it ignores every key but POWER."""
+        if not self.state.power:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="clock_off",
+                translation_placeholders={"name": self.name},
+            )
+
+    def _ble_device(self) -> BLEDevice | None:
         return bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
 
     @callback
@@ -187,7 +243,15 @@ class CltDevice:
         self, service_info: bluetooth.BluetoothServiceInfoBleak, _change: bluetooth.BluetoothChange
     ) -> None:
         self.rssi = service_info.rssi
+        if not self._present:
+            self._present = True
+            self._notify()
         self.client.poke()
+
+    @callback
+    def _on_unavailable(self, _service_info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        self._present = False
+        self._notify()
 
     @callback
     def _on_sent(self, command: Command) -> None:
@@ -196,7 +260,8 @@ class CltDevice:
     @callback
     def _set_state(self, state: ClockState) -> None:
         self.state = state
-        self._store.async_delay_save(self.state.to_dict, SAVE_DELAY)
+        if not self._stopped:
+            self._store.async_delay_save(self.state.to_dict, SAVE_DELAY)
         self._notify()
 
     @callback

@@ -2237,6 +2237,7 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
     }
   },
   "exceptions": {
+    "clock_off": { "message": "{name} is off. Switch it on first." },
     "send_failed": { "message": "Could not send to {name}: {error}" },
     "unknown_device": { "message": "Device {device_id} is not a set-up CLT clock." }
   },
@@ -2366,6 +2367,7 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
     }
   },
   "exceptions": {
+    "clock_off": { "message": "{name} ist ausgeschaltet. Bitte zuerst einschalten." },
     "send_failed": { "message": "Senden an {name} fehlgeschlagen: {error}" },
     "unknown_device": { "message": "Gerät {device_id} ist keine eingerichtete CLT-Uhr." }
   },
@@ -2423,6 +2425,7 @@ pytest-homeassistant-custom-component enthalten): `uv add --dev aiousbwatcher py
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from unittest.mock import patch
@@ -2482,13 +2485,34 @@ def make_service_info(address: str = ADDRESS, name: str = NAME) -> BluetoothServ
 class FakeClient:
     """Replaces CltClient in HA tests and records sent commands."""
 
-    def __init__(self, name, device_provider, *, on_sent: Callable[[Command], None], **_: object) -> None:
+    def __init__(
+        self,
+        name,
+        device_provider,
+        *,
+        command_delay: float,
+        keep_connected: bool,
+        on_sent: Callable[[Command], None],
+        **_: object,
+    ) -> None:
+        self.device_provider = device_provider
+        self.command_delay = command_delay
+        self.keep_connected = keep_connected
         self.sent: list[Command] = []
         self.on_sent = on_sent
         self.connected = True
+        self.stopped = False
+        self.pokes = 0
         # Fail the next send once after this many commands (None: never). A value
         # equal to the number of commands fails after the last one.
         self.fail_after: int | None = None
+        # Let the next send return False (replaced by a newer job with the same
+        # key) after this many commands.
+        self.supersede_after: int | None = None
+        # Pause the next send before the command with this index until
+        # release() or stop() is called.
+        self.hold_after: int | None = None
+        self._held: list[tuple[asyncio.Future[None], int]] = []
         self.calls: list[tuple[list[Command], str | None, bool]] = []
         self.history: deque[tuple[float, str]] = deque(maxlen=20)
         self._listeners: list[Callable[[bool], None]] = []
@@ -2497,10 +2521,12 @@ class FakeClient:
         return None
 
     async def stop(self) -> None:
-        return None
+        """Like CltClient.stop: pending sends fail with the number already sent."""
+        self.stopped = True
+        self._fail_held("client stopped")
 
     def poke(self) -> None:
-        return None
+        self.pokes += 1
 
     def add_listener(self, listener: Callable[[bool], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -2511,14 +2537,40 @@ class FakeClient:
         for listener in list(self._listeners):
             listener(connected)
 
+    def release(self, *, fail: bool = False) -> None:
+        """Continue (or fail) the send that hold_after paused."""
+        if fail:
+            self._fail_held("link lost")
+            return
+        held, self._held = self._held, []
+        for future, _index in held:
+            future.set_result(None)
+
+    def _fail_held(self, message: str) -> None:
+        held, self._held = self._held, []
+        for future, index in held:
+            future.set_exception(CltConnectionError(message, sent=index))
+
     async def send(
         self, commands: Sequence[Command], *, key: str | None = None, sequence: bool = False
     ) -> bool:
+        if self.stopped:
+            raise CltConnectionError("client stopped")
+        if sequence and key is not None:
+            raise ValueError("a sequence job cannot have a key")
         self.calls.append((list(commands), key, sequence))
         limit, self.fail_after = self.fail_after, None
+        supersede, self.supersede_after = self.supersede_after, None
+        hold, self.hold_after = self.hold_after, None
         for index, command in enumerate(commands):
+            if hold is not None and index == hold:
+                future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                self._held.append((future, index))
+                await future
             if limit is not None and index >= limit:
                 raise CltConnectionError("link lost", sent=index)
+            if supersede is not None and index >= supersede:
+                return False
             self.sent.append(command)
             self.on_sent(command)
         if limit is not None:
@@ -2574,6 +2626,15 @@ def entity_id_for(hass: HomeAssistant, platform: str, key: str) -> str:
     entity_id = er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{ADDRESS}_{key}")
     assert entity_id is not None, f"{platform} {key} not registered"
     return entity_id
+
+
+async def wait_until_held(client: FakeClient) -> None:
+    """Let the event loop run until a send paused at hold_after."""
+    for _ in range(50):
+        if client._held:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("send was not held")
 ```
 
 **Step 3: Commit** (zusammen mit Task 11, da die Fixtures ohne Coordinator nicht laufen)
@@ -2587,26 +2648,28 @@ def entity_id_for(hass: HomeAssistant, platform: str, key: str) -> str:
 - Create: `custom_components/clt_wortuhr/entity.py`
 - Modify: `custom_components/clt_wortuhr/__init__.py`
 - Create (Platzhalter): `button.py`, `light.py`, `select.py`, `switch.py`, `config_flow.py`
-- Test: `tests/ha/test_init.py`
+- Test: `tests/ha/test_init.py`, `tests/ha/test_coordinator.py`
 
 **Step 1: Failing Test schreiben**
 
 ```python
 """Tests for setup, unload and state persistence."""
 
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.clt_wortuhr.const import DOMAIN
 from custom_components.clt_wortuhr.protocol import Command
 
-from .conftest import ADDRESS, NAME, FakeClient
+from .conftest import ADDRESS, NAME, FakeClient, wait_until_held
 
 
 async def test_setup_and_unload(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
@@ -2732,11 +2795,258 @@ async def test_stored_state_wins_over_entry_data(
         await hass.async_block_till_done()
     state = entry.runtime_data.state
     assert (state.power, state.ldr, state.region, state.level) == (False, True, "CH", 4)
+
+
+async def test_client_stopped_when_setup_fails_after_start(
+    hass: HomeAssistant, fake_clients: list[FakeClient]
+) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, title=NAME, data={"address": ADDRESS})
+    entry.add_to_hass(hass)
+    with (
+        patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1),
+        patch.object(
+            hass.config_entries, "async_forward_entry_setups", side_effect=RuntimeError("boom")
+        ),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert fake_clients[0].stopped is True
+
+
+async def test_nothing_is_saved_after_unload(
+    hass: HomeAssistant,
+    setup_entry: MockConfigEntry,
+    fake_clients: list[FakeClient],
+    hass_storage: dict[str, Any],
+) -> None:
+    device = setup_entry.runtime_data
+    fake_clients[0].hold_after = 2  # one showing press, one advancing press: DE -> DE_SW
+    task = hass.async_create_task(device.async_set_region("CH"))
+    await wait_until_held(fake_clients[0])
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    with pytest.raises(HomeAssistantError):
+        await task
+    key = f"{DOMAIN}.{setup_entry.entry_id}"
+    # The correction of the cut-off sequence is part of the final save ...
+    assert hass_storage[key]["data"]["region"] == "DE_SW"
+    # ... and nothing changes the file afterwards.
+    device.set_assumed(power=False)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=60))
+    await hass.async_block_till_done()
+    assert hass_storage[key]["data"]["power"] is True
+
+
+async def test_remove_entry_deletes_stored_state(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, hass_storage: dict[str, Any]
+) -> None:
+    key = f"{DOMAIN}.{setup_entry.entry_id}"
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    assert key in hass_storage
+    await hass.config_entries.async_remove(setup_entry.entry_id)
+    await hass.async_block_till_done()
+    assert key not in hass_storage
+```
+
+`tests/ha/test_coordinator.py`:
+
+```python
+"""Tests for the assumed-state rules and availability of CltDevice."""
+
+from typing import Any
+from unittest.mock import patch
+
+from homeassistant.components import bluetooth
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
+import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr.const import CONF_COMMAND_DELAY_MS, CONF_KEEP_CONNECTED, DOMAIN
+from custom_components.clt_wortuhr.coordinator import CltDevice
+from custom_components.clt_wortuhr.entity import CltEntity
+from custom_components.clt_wortuhr.protocol import Command
+
+from .conftest import ADDRESS, NAME, FakeClient, make_service_info, wait_until_held
+
+
+async def _setup(hass: HomeAssistant, options: dict[str, Any]) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=ADDRESS, title=NAME, data={"address": ADDRESS}, options=options
+    )
+    entry.add_to_hass(hass)
+    with patch("homeassistant.components.bluetooth.async_scanner_count", return_value=1):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda device: device.async_set_level(3),
+        lambda device: device.async_set_ldr(True),
+        lambda device: device.async_set_region("CH"),
+    ],
+    ids=["level", "ldr", "region"],
+)
+async def test_commands_refused_while_clock_is_off(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], call
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(power=False)
+    with pytest.raises(ServiceValidationError) as err:
+        await call(device)
+    assert err.value.translation_key == "clock_off"
+    assert fake_clients[0].calls == []
+
+
+async def test_set_level_validates_before_pressing_ldr(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(ldr=True)
+    with pytest.raises(ValueError):
+        await device.async_set_level(99)
+    assert fake_clients[0].calls == []
+    assert device.state.ldr is True
+
+
+async def test_superseded_level_stays_unknown(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(level=5)
+    fake_clients[0].supersede_after = 3
+    await device.async_set_level(2)
+    assert device.state.level is None
+
+
+async def test_failed_level_stays_unknown(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(level=5)
+    fake_clients[0].fail_after = 3
+    with pytest.raises(HomeAssistantError):
+        await device.async_set_level(2)
+    assert device.state.level is None
+
+
+async def test_level_unknown_when_ldr_went_automatic_meanwhile(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    fake_clients[0].hold_after = 3
+    task = hass.async_create_task(device.async_set_level(4))
+    await wait_until_held(fake_clients[0])
+    device.set_assumed(ldr=True)
+    fake_clients[0].release()
+    await task
+    assert device.state.level is None
+
+
+async def test_ldr_success_ignored_when_clock_went_off_meanwhile(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    fake_clients[0].hold_after = 1
+    task = hass.async_create_task(device.async_set_ldr(True))
+    await wait_until_held(fake_clients[0])
+    device.set_assumed(power=False)
+    fake_clients[0].release()
+    await task
+    assert device.state.ldr is False
+
+
+async def test_region_failure_ignored_when_clock_went_off_meanwhile(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    fake_clients[0].hold_after = 3
+    task = hass.async_create_task(device.async_set_region("CH"))
+    await wait_until_held(fake_clients[0])
+    device.set_assumed(power=False)
+    fake_clients[0].release(fail=True)
+    with pytest.raises(HomeAssistantError):
+        await task
+    assert device.state.region == "DE"
+
+
+async def test_failed_region_sequence_wraps_past_the_last_region(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(region="NL")
+    fake_clients[0].fail_after = 3  # one showing press, two advancing presses: NL -> ES -> DE
+    with pytest.raises(HomeAssistantError):
+        await device.async_set_region("DE_SW")
+    assert device.state.region == "DE"
+
+
+async def test_options_reach_the_client(hass: HomeAssistant, fake_clients: list[FakeClient]) -> None:
+    await _setup(hass, {CONF_COMMAND_DELAY_MS: 200, CONF_KEEP_CONNECTED: False})
+    assert fake_clients[0].command_delay == 0.2
+    assert fake_clients[0].keep_connected is False
+
+
+async def test_availability_follows_the_connection(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    calls: list[None] = []
+    device.add_listener(lambda: calls.append(None))
+    assert device.available is True
+    fake_clients[0].set_connected(False)
+    assert device.available is False
+    assert len(calls) == 1
+
+
+async def test_on_demand_availability_follows_advertisements(
+    hass: HomeAssistant, fake_clients: list[FakeClient]
+) -> None:
+    unavailable_callbacks = []
+    real_track = bluetooth.async_track_unavailable
+
+    def track(hass, callback, address, connectable=True):
+        unavailable_callbacks.append(callback)
+        return real_track(hass, callback, address, connectable)
+
+    with patch("homeassistant.components.bluetooth.async_track_unavailable", side_effect=track):
+        entry = await _setup(hass, {CONF_KEEP_CONNECTED: False})
+    device: CltDevice = entry.runtime_data
+    calls: list[None] = []
+    device.add_listener(lambda: calls.append(None))
+    assert device.available is False
+
+    bluetooth.async_get_advertisement_callback(hass)(make_service_info())
+    assert device.available is True
+    assert device.rssi == -60
+    assert fake_clients[0].pokes == 1
+    assert len(calls) == 1
+    bluetooth.async_get_advertisement_callback(hass)(make_service_info())
+    assert len(calls) == 1  # still present, nothing changed
+
+    assert len(unavailable_callbacks) == 1
+    with patch("homeassistant.components.bluetooth.async_address_present", return_value=False):
+        unavailable_callbacks[0](make_service_info())
+        assert device.available is False
+    assert len(calls) == 2
+
+
+async def test_entities_link_the_bluetooth_connection(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    entity = CltEntity(setup_entry.runtime_data, "power")
+    assert entity.device_info is not None
+    assert entity.device_info["connections"] == {(CONNECTION_BLUETOOTH, ADDRESS)}
+    assert entity.unique_id == f"{ADDRESS}_power"
 ```
 
 **Step 2: Test laufen lassen**
 
-Run: `.\tools\run-tests.ps1 tests/ha/test_init.py -q`
+Run: `.\tools\run-tests.ps1 tests/ha/test_init.py tests/ha/test_coordinator.py -q`
 Expected: FAIL (`coordinator` fehlt bzw. `async_setup_entry` nicht definiert)
 
 **Step 3: `coordinator.py`**
@@ -2752,11 +3062,13 @@ from dataclasses import replace
 import logging
 from typing import Any
 
+from bleak.backends.device import BLEDevice
+
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.storage import Store
 
 from .client import CltClient, CltConnectionError
@@ -2782,6 +3094,11 @@ STORAGE_VERSION = 1
 SAVE_DELAY = 5
 
 
+def storage_key(entry_id: str) -> str:
+    """Storage key of the assumed state of one config entry."""
+    return f"{DOMAIN}.{entry_id}"
+
+
 class CltDevice:
     """Everything Home Assistant knows about one clock."""
 
@@ -2798,7 +3115,11 @@ class CltDevice:
             ldr=entry.data.get(CONF_INITIAL_LDR, False),
             region=entry.data.get(CONF_INITIAL_REGION, DEFAULT_INITIAL_REGION),
         )
-        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, storage_key(entry.entry_id))
+        # Set once the final state was saved on unload: later changes stay in memory.
+        self._stopped = False
+        # Whether the clock was advertising when last checked (on-demand availability).
+        self._present = False
         self._listeners: list[Callable[[], None]] = []
         # LDR and REGION sequences are planned from the assumed state, so they
         # must not overlap: a second plan would start from a stale value.
@@ -2819,6 +3140,10 @@ class CltDevice:
             self.state = ClockState.from_dict(stored)
         self.client.add_listener(lambda _connected: self._notify())
         await self.client.start()
+        # Stops the client if the setup fails later on. stop() is idempotent, so
+        # the regular unload path may stop it first.
+        self.entry.async_on_unload(self.client.stop)
+        self._present = bluetooth.async_address_present(self.hass, self.address, connectable=True)
         self.entry.async_on_unload(
             bluetooth.async_register_callback(
                 self.hass,
@@ -2827,10 +3152,19 @@ class CltDevice:
                 bluetooth.BluetoothScanningMode.ACTIVE,
             )
         )
+        self.entry.async_on_unload(
+            bluetooth.async_track_unavailable(
+                self.hass, self._on_unavailable, self.address, connectable=True
+            )
+        )
 
     async def async_stop(self) -> None:
         """Stop the client and flush the state to disk."""
         await self.client.stop()
+        # Let the callers of failed jobs run their state corrections, so that
+        # they are part of the final save.
+        await asyncio.sleep(0)
+        self._stopped = True
         await self._store.async_save(self.state.to_dict())
 
     # ---------------------------------------------------------------- public
@@ -2882,37 +3216,60 @@ class CltDevice:
         locked sequence job without a key: a later brightness change may replace the
         DARKER/BRIGHTER run, but must never cut the LDR double press in half.
         """
+        self._ensure_on()
+        # Validate the level before anything is pressed.
+        commands = plan_level(level=level, steps=self.steps)
         await self.async_set_ldr(False)
+        # From here to the point where client.send queues the brightness job
+        # there is no await: no other LDR job can be queued in between, so the
+        # clock is still on manual brightness when the job runs.
         self._set_state(replace(self.state, level=None))
-        if await self.async_send(plan_level(level=level, steps=self.steps), key="brightness"):
-            self._set_state(replace(self.state, level=level))
+        if await self.async_send(commands, key="brightness"):
+            # The clock may have been switched off, or to the light sensor, while
+            # the job ran. Then the level is unknown.
+            known = self.state.power and not self.state.ldr
+            self._set_state(replace(self.state, level=level if known else None))
 
     async def async_set_ldr(self, target: bool) -> None:
         """Switch the light sensor to automatic (True) or manual (False)."""
         async with self._sequence_lock:
+            self._ensure_on()
 
             def failed(err: CltConnectionError) -> None:
-                # The second press is the one that switches.
-                if err.sent >= 2:
+                # The second press is the one that switches. A clock switched off
+                # in the meantime ignored the presses.
+                if err.sent >= 2 and self.state.power:
                     self._set_state(replace(self.state, ldr=not self.state.ldr))
 
-            if await self.async_send(
-                plan_ldr(current=self.state.ldr, target=target), sequence=True, on_failure=failed
+            if (
+                await self.async_send(
+                    plan_ldr(current=self.state.ldr, target=target), sequence=True, on_failure=failed
+                )
+                and self.state.power
             ):
                 self._set_state(replace(self.state, ldr=target))
 
     async def async_set_region(self, target: str) -> None:
         """Move the REGION setting to target, one of protocol.REGIONS."""
         async with self._sequence_lock:
+            self._ensure_on()
 
             def failed(err: CltConnectionError) -> None:
                 # The first press only shows the region, each further one advances it.
+                # A clock switched off in the meantime ignored the presses.
+                if not self.state.power:
+                    return
                 advanced = max(0, err.sent - 1)
                 index = (REGIONS.index(self.state.region) + advanced) % len(REGIONS)
                 self._set_state(replace(self.state, region=REGIONS[index]))
 
-            if await self.async_send(
-                plan_region(current=self.state.region, target=target), sequence=True, on_failure=failed
+            if (
+                await self.async_send(
+                    plan_region(current=self.state.region, target=target),
+                    sequence=True,
+                    on_failure=failed,
+                )
+                and self.state.power
             ):
                 self._set_state(replace(self.state, region=target))
 
@@ -2923,7 +3280,16 @@ class CltDevice:
 
     # -------------------------------------------------------------- internal
 
-    def _ble_device(self):
+    def _ensure_on(self) -> None:
+        """Refuse settings while the clock is off: it ignores every key but POWER."""
+        if not self.state.power:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="clock_off",
+                translation_placeholders={"name": self.name},
+            )
+
+    def _ble_device(self) -> BLEDevice | None:
         return bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
 
     @callback
@@ -2931,7 +3297,15 @@ class CltDevice:
         self, service_info: bluetooth.BluetoothServiceInfoBleak, _change: bluetooth.BluetoothChange
     ) -> None:
         self.rssi = service_info.rssi
+        if not self._present:
+            self._present = True
+            self._notify()
         self.client.poke()
+
+    @callback
+    def _on_unavailable(self, _service_info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        self._present = False
+        self._notify()
 
     @callback
     def _on_sent(self, command: Command) -> None:
@@ -2940,7 +3314,8 @@ class CltDevice:
     @callback
     def _set_state(self, state: ClockState) -> None:
         self.state = state
-        self._store.async_delay_save(self.state.to_dict, SAVE_DELAY)
+        if not self._stopped:
+            self._store.async_delay_save(self.state.to_dict, SAVE_DELAY)
         self._notify()
 
     @callback
@@ -2986,6 +3361,7 @@ class CltEntity(Entity):
         return self._device.available
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
         self.async_on_remove(self._device.add_listener(self.async_write_ha_state))
 ```
 
@@ -3002,10 +3378,11 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN
-from .coordinator import CltDevice
+from .coordinator import STORAGE_VERSION, CltDevice, storage_key
 
 PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.LIGHT, Platform.SELECT, Platform.SWITCH]
 
@@ -3015,7 +3392,7 @@ type CltConfigEntry = ConfigEntry[CltDevice]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up services and frontend once for all clocks."""
+    """Set up the integration once, before any clock."""
     return True
 
 
@@ -3037,6 +3414,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: CltConfigEntry) -> bool
     if unloaded:
         await entry.runtime_data.async_stop()
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: CltConfigEntry) -> None:
+    """Delete the stored assumed state of a removed clock."""
+    await Store(hass, STORAGE_VERSION, storage_key(entry.entry_id)).async_remove()
 
 
 async def _async_reload(hass: HomeAssistant, entry: CltConfigEntry) -> None:
@@ -3080,7 +3462,7 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
 
 **Step 6: Tests laufen lassen**
 
-Run: `.\tools\run-tests.ps1 tests/ha/test_init.py -q`
+Run: `.\tools\run-tests.ps1 tests/ha/test_init.py tests/ha/test_coordinator.py -q`
 Expected: alle PASS
 
 **Step 7: Commit**
