@@ -1,7 +1,10 @@
 import type { HassEntity, HomeAssistant } from "./types";
 
+/** Replaced by the version from manifest.json when rollup builds the bundle. */
+declare const __CARD_VERSION__: string;
+
 export const DOMAIN = "clt_wortuhr";
-export const CARD_VERSION = "0.1.0";
+export const CARD_VERSION = __CARD_VERSION__;
 
 export interface ClockColor {
   key: string;
