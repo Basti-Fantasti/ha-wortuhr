@@ -754,6 +754,8 @@ den angenommenen Zustand verändert.
 ```python
 """Tests for the assumed state model."""
 
+import json
+
 import pytest
 
 from custom_components.clt_wortuhr.protocol import Command
@@ -870,6 +872,52 @@ def test_from_dict_ignores_garbage() -> None:
 
 def test_from_dict_missing_region_is_de() -> None:
     assert ClockState.from_dict({"power": True}).region == "DE"
+
+
+def test_apply_brighter_one_step() -> None:
+    assert apply(ClockState(level=5), Command.BRIGHTER, steps=10).level == 6
+
+
+def test_apply_clamps_level_above_steps() -> None:
+    # A stored level can exceed steps after the steps option was lowered.
+    assert apply(ClockState(level=15), Command.DARKER, steps=10).level == 9
+    assert apply(ClockState(level=15), Command.BRIGHTER, steps=10).level == 10
+
+
+def test_apply_color_works_again_after_power_on() -> None:
+    state = apply(ClockState(power=False), Command.POWER, steps=10)
+    assert apply(state, Command.RED, steps=10).color is Command.RED
+
+
+@pytest.mark.parametrize("level", [True, False, 0, -3, 2.5, "4"])
+def test_from_dict_rejects_invalid_level(level: object) -> None:
+    assert ClockState.from_dict({"level": level}).level is None
+
+
+def test_from_dict_rejects_non_bool_toggles() -> None:
+    state = ClockState.from_dict({"power": "false", "ldr": "true"})
+    assert (state.power, state.ldr) == (ClockState().power, ClockState().ldr)
+
+
+@pytest.mark.parametrize("data", [None, [], "x"])
+def test_from_dict_non_mapping_gives_defaults(data: object) -> None:
+    assert ClockState.from_dict(data) == ClockState()
+
+
+def test_to_dict_is_json_serializable() -> None:
+    state = ClockState(color=Command.RAINBOW, level=4, region="CH")
+    assert ClockState.from_dict(json.loads(json.dumps(state.to_dict()))) == state
+
+
+@pytest.mark.parametrize("level", [0, 11])
+def test_plan_level_rejects_out_of_range(level: int) -> None:
+    with pytest.raises(ValueError):
+        plan_level(level=level, steps=10)
+
+
+def test_plan_region_unknown_raises() -> None:
+    with pytest.raises(ValueError):
+        plan_region(current="DE", target="XX")
 ```
 
 **Step 2: Test laufen lassen**
@@ -888,6 +936,7 @@ clock shows and updates it after every command that was sent successfully.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
@@ -920,20 +969,25 @@ class ClockState:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ClockState:
+    def from_dict(cls, data: Any) -> ClockState:
         """Restore from storage, falling back to defaults for invalid values."""
         default = cls()
+        if not isinstance(data, Mapping):
+            return default
+        power = data.get("power")
+        ldr = data.get("ldr")
         color = Command.__members__.get(str(data.get("color")), default.color)
         transition = Command.__members__.get(str(data.get("transition")), default.transition)
         level = data.get("level")
         region = data.get("region")
         # Older versions stored a "seconds" toggle. It is ignored.
         return cls(
-            power=bool(data.get("power", default.power)),
+            power=power if isinstance(power, bool) else default.power,
             color=color if color in COLOR_COMMANDS else default.color,
-            level=level if isinstance(level, int) and level > 0 else None,
+            # bool is a subclass of int and must not pass as a level.
+            level=level if type(level) is int and level > 0 else None,
             transition=transition if transition in TRANSITION_COMMANDS else default.transition,
-            ldr=bool(data.get("ldr", default.ldr)),
+            ldr=ldr if isinstance(ldr, bool) else default.ldr,
             region=region if region in REGIONS else default.region,
         )
 
@@ -956,7 +1010,8 @@ def plan_region(*, current: str, target: str) -> list[Command]:
     """Commands to move the REGION setting from current to target.
 
     The first press only shows the current region, each further press within
-    about 1.5 s moves one entry forward. The list wraps around.
+    about 1.5 s moves one entry forward. The list wraps around. Raises
+    ValueError for a name that is not in REGIONS.
     """
     if current == target:
         return []
@@ -970,6 +1025,8 @@ def plan_level(*, level: int, steps: int) -> list[Command]:
     The clock only knows brighter/darker. Going down more often than there are
     levels puts it at the minimum regardless of where it was.
     """
+    if not 1 <= level <= steps:
+        raise ValueError(f"level {level} outside 1..{steps}")
     return [Command.DARKER] * (steps + 2) + [Command.BRIGHTER] * (level - 1)
 
 
@@ -991,10 +1048,12 @@ def apply(state: ClockState, command: Command, *, steps: int) -> ClockState:
         return replace(state, transition=command)
     if state.ldr or state.level is None:
         return state
+    # A stored level can exceed steps after the steps option was lowered.
+    current = min(state.level, steps)
     if command is Command.BRIGHTER:
-        return replace(state, level=min(steps, state.level + 1))
+        return replace(state, level=min(steps, current + 1))
     if command is Command.DARKER:
-        return replace(state, level=max(1, state.level - 1))
+        return replace(state, level=max(1, current - 1))
     return state
 ```
 

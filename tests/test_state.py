@@ -1,5 +1,7 @@
 """Tests for the assumed state model."""
 
+import json
+
 import pytest
 
 from custom_components.clt_wortuhr.protocol import Command
@@ -116,3 +118,49 @@ def test_from_dict_ignores_garbage() -> None:
 
 def test_from_dict_missing_region_is_de() -> None:
     assert ClockState.from_dict({"power": True}).region == "DE"
+
+
+def test_apply_brighter_one_step() -> None:
+    assert apply(ClockState(level=5), Command.BRIGHTER, steps=10).level == 6
+
+
+def test_apply_clamps_level_above_steps() -> None:
+    # A stored level can exceed steps after the steps option was lowered.
+    assert apply(ClockState(level=15), Command.DARKER, steps=10).level == 9
+    assert apply(ClockState(level=15), Command.BRIGHTER, steps=10).level == 10
+
+
+def test_apply_color_works_again_after_power_on() -> None:
+    state = apply(ClockState(power=False), Command.POWER, steps=10)
+    assert apply(state, Command.RED, steps=10).color is Command.RED
+
+
+@pytest.mark.parametrize("level", [True, False, 0, -3, 2.5, "4"])
+def test_from_dict_rejects_invalid_level(level: object) -> None:
+    assert ClockState.from_dict({"level": level}).level is None
+
+
+def test_from_dict_rejects_non_bool_toggles() -> None:
+    state = ClockState.from_dict({"power": "false", "ldr": "true"})
+    assert (state.power, state.ldr) == (ClockState().power, ClockState().ldr)
+
+
+@pytest.mark.parametrize("data", [None, [], "x"])
+def test_from_dict_non_mapping_gives_defaults(data: object) -> None:
+    assert ClockState.from_dict(data) == ClockState()
+
+
+def test_to_dict_is_json_serializable() -> None:
+    state = ClockState(color=Command.RAINBOW, level=4, region="CH")
+    assert ClockState.from_dict(json.loads(json.dumps(state.to_dict()))) == state
+
+
+@pytest.mark.parametrize("level", [0, 11])
+def test_plan_level_rejects_out_of_range(level: int) -> None:
+    with pytest.raises(ValueError):
+        plan_level(level=level, steps=10)
+
+
+def test_plan_region_unknown_raises() -> None:
+    with pytest.raises(ValueError):
+        plan_region(current="DE", target="XX")

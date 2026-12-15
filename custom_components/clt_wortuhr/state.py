@@ -6,6 +6,7 @@ clock shows and updates it after every command that was sent successfully.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
@@ -38,20 +39,25 @@ class ClockState:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ClockState:
+    def from_dict(cls, data: Any) -> ClockState:
         """Restore from storage, falling back to defaults for invalid values."""
         default = cls()
+        if not isinstance(data, Mapping):
+            return default
+        power = data.get("power")
+        ldr = data.get("ldr")
         color = Command.__members__.get(str(data.get("color")), default.color)
         transition = Command.__members__.get(str(data.get("transition")), default.transition)
         level = data.get("level")
         region = data.get("region")
         # Older versions stored a "seconds" toggle. It is ignored.
         return cls(
-            power=bool(data.get("power", default.power)),
+            power=power if isinstance(power, bool) else default.power,
             color=color if color in COLOR_COMMANDS else default.color,
-            level=level if isinstance(level, int) and level > 0 else None,
+            # bool is a subclass of int and must not pass as a level.
+            level=level if type(level) is int and level > 0 else None,
             transition=transition if transition in TRANSITION_COMMANDS else default.transition,
-            ldr=bool(data.get("ldr", default.ldr)),
+            ldr=ldr if isinstance(ldr, bool) else default.ldr,
             region=region if region in REGIONS else default.region,
         )
 
@@ -74,7 +80,8 @@ def plan_region(*, current: str, target: str) -> list[Command]:
     """Commands to move the REGION setting from current to target.
 
     The first press only shows the current region, each further press within
-    about 1.5 s moves one entry forward. The list wraps around.
+    about 1.5 s moves one entry forward. The list wraps around. Raises
+    ValueError for a name that is not in REGIONS.
     """
     if current == target:
         return []
@@ -88,6 +95,8 @@ def plan_level(*, level: int, steps: int) -> list[Command]:
     The clock only knows brighter/darker. Going down more often than there are
     levels puts it at the minimum regardless of where it was.
     """
+    if not 1 <= level <= steps:
+        raise ValueError(f"level {level} outside 1..{steps}")
     return [Command.DARKER] * (steps + 2) + [Command.BRIGHTER] * (level - 1)
 
 
@@ -109,8 +118,10 @@ def apply(state: ClockState, command: Command, *, steps: int) -> ClockState:
         return replace(state, transition=command)
     if state.ldr or state.level is None:
         return state
+    # A stored level can exceed steps after the steps option was lowered.
+    current = min(state.level, steps)
     if command is Command.BRIGHTER:
-        return replace(state, level=min(steps, state.level + 1))
+        return replace(state, level=min(steps, current + 1))
     if command is Command.DARKER:
-        return replace(state, level=max(1, state.level - 1))
+        return replace(state, level=max(1, current - 1))
     return state
