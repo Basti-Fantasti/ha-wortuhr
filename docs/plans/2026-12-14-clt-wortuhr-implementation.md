@@ -1089,26 +1089,35 @@ import asyncio
 import pytest
 from bleak.exc import BleakError
 
-from custom_components.clt_wortuhr.client import CltClient, CltConnectionError
+from custom_components.clt_wortuhr.client import SEQUENCE_SETTLE, CltClient, CltConnectionError
 from custom_components.clt_wortuhr.protocol import Command, encode
+
+real_sleep = asyncio.sleep
 
 
 class FakeBleakClient:
     """Stands in for a connected BleakClient."""
 
-    def __init__(self, fail_writes: int = 0) -> None:
+    def __init__(
+        self,
+        fail_writes: int = 0,
+        fail_on: set[int] | None = None,
+        error: type[Exception] = BleakError,
+    ) -> None:
         self.writes: list[bytes] = []
         self.is_connected = True
         self.fail_writes = fail_writes
+        self.fail_on = fail_on or set()
+        self.error = error
+        self.attempts = 0
 
     async def write_gatt_char(self, uuid: str, data: bytes, response: bool) -> None:
-        if self.fail_writes:
-            self.fail_writes -= 1
-            raise BleakError("write failed")
+        attempt = self.attempts
+        self.attempts += 1
+        if self.fail_writes or attempt in self.fail_on:
+            self.fail_writes = max(0, self.fail_writes - 1)
+            raise self.error("write failed")
         self.writes.append(data)
-
-    async def start_notify(self, uuid, callback) -> None:
-        return None
 
     async def disconnect(self) -> None:
         self.is_connected = False
@@ -1130,15 +1139,33 @@ class FakeConnector:
         return self.client
 
 
-def make_client(connector, device: object | None = "dev", **kwargs) -> CltClient:
+class Sleeps:
+    """Replaces asyncio.sleep: records the arguments and returns at once."""
+
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+
+    async def __call__(self, delay: float) -> None:
+        self.calls.append(delay)
+
+
+def make_client(
+    connector, device: object | None = "dev", command_delay: float = 0, **kwargs
+) -> CltClient:
     return CltClient(
         "BT150095",
         lambda: device,
-        command_delay=0,
+        command_delay=command_delay,
         keep_connected=False,
         connector=connector,
         **kwargs,
     )
+
+
+async def run_loop() -> None:
+    """Let every ready task run for a few iterations."""
+    for _ in range(5):
+        await real_sleep(0)
 
 
 async def test_sends_in_order() -> None:
@@ -1153,22 +1180,48 @@ async def test_sends_in_order() -> None:
     assert [name for _, name in client.history] == ["POWER", "RED"]
 
 
+async def test_command_delay_is_applied_after_every_command() -> None:
+    sleeps = Sleeps()
+    client = make_client(FakeConnector(FakeBleakClient()), command_delay=0.25, sleep=sleeps)
+    await client.start()
+    await client.send([Command.POWER, Command.RED, Command.GREEN])
+    await client.stop()
+    assert sleeps.calls == [0.25, 0.25, 0.25]
+
+
 async def test_retries_once_after_write_error() -> None:
     fake = FakeBleakClient(fail_writes=1)
     connector = FakeConnector(fake)
-    client = make_client(connector)
+    sent: list[Command] = []
+    client = make_client(connector, on_sent=sent.append)
     await client.start()
     assert await client.send([Command.RED]) is True
     await client.stop()
     assert fake.writes == [encode(Command.RED)]
+    assert connector.connects == 2
+    assert sent == [Command.RED]
+    assert [name for _, name in client.history] == ["RED"]
+
+
+async def test_resumes_non_sequence_job_without_repeating_sent_commands() -> None:
+    fake = FakeBleakClient(fail_on={1})
+    connector = FakeConnector(fake)
+    sent: list[Command] = []
+    client = make_client(connector, on_sent=sent.append)
+    await client.start()
+    assert await client.send([Command.POWER, Command.RED, Command.GREEN]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.POWER), encode(Command.RED), encode(Command.GREEN)]
+    assert sent == [Command.POWER, Command.RED, Command.GREEN]
     assert connector.connects == 2
 
 
 async def test_raises_after_second_failure() -> None:
     client = make_client(FakeConnector(FakeBleakClient(fail_writes=2)))
     await client.start()
-    with pytest.raises(CltConnectionError):
+    with pytest.raises(CltConnectionError) as info:
         await client.send([Command.RED])
+    assert info.value.sent == 0
     await client.stop()
 
 
@@ -1196,6 +1249,61 @@ async def test_newer_job_with_same_key_supersedes_older() -> None:
     assert fake.writes == [encode(Command.BRIGHTER)]
 
 
+async def test_supersede_in_the_middle_of_a_job_stops_it() -> None:
+    fake = FakeBleakClient()
+    sent: list[Command] = []
+    tasks: list[asyncio.Task[bool]] = []
+
+    async def sleep(delay: float) -> None:
+        # Runs after the first command: a newer job arrives meanwhile.
+        if not tasks:
+            tasks.append(asyncio.create_task(client.send([Command.BRIGHTER], key="brightness")))
+            await real_sleep(0)
+
+    client = make_client(FakeConnector(fake), command_delay=0.1, on_sent=sent.append, sleep=sleep)
+    await client.start()
+    assert await client.send([Command.DARKER] * 5, key="brightness") is False
+    assert await tasks[0] is True
+    await client.stop()
+    assert sent == [Command.DARKER, Command.BRIGHTER]
+    assert fake.writes == [encode(Command.DARKER), encode(Command.BRIGHTER)]
+
+
+async def test_jobs_without_key_are_never_superseded() -> None:
+    gate = asyncio.Event()
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake, gate))
+    await client.start()
+    first = asyncio.create_task(client.send([Command.DARKER], key="brightness"))
+    await run_loop()
+    plain = asyncio.create_task(client.send([Command.LDR, Command.LDR]))
+    plain_again = asyncio.create_task(client.send([Command.POWER]))
+    second = asyncio.create_task(client.send([Command.BRIGHTER], key="brightness"))
+    await run_loop()
+    gate.set()
+    assert await first is False
+    assert await plain is True
+    assert await plain_again is True
+    assert await second is True
+    await client.stop()
+    assert fake.writes == [encode(c) for c in (Command.LDR, Command.LDR, Command.POWER, Command.BRIGHTER)]
+
+
+async def test_different_keys_are_independent() -> None:
+    gate = asyncio.Event()
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake, gate))
+    await client.start()
+    one = asyncio.create_task(client.send([Command.DARKER], key="brightness"))
+    two = asyncio.create_task(client.send([Command.RED], key="color"))
+    await run_loop()
+    gate.set()
+    assert await one is True
+    assert await two is True
+    await client.stop()
+    assert fake.writes == [encode(Command.DARKER), encode(Command.RED)]
+
+
 async def test_listeners_see_connection_changes() -> None:
     seen: list[bool] = []
     client = make_client(FakeConnector(FakeBleakClient()))
@@ -1204,6 +1312,169 @@ async def test_listeners_see_connection_changes() -> None:
     await client.send([Command.RED])
     await client.stop()
     assert seen == [True, False]
+
+
+async def test_eof_error_fails_the_job_but_not_the_worker() -> None:
+    fake = FakeBleakClient(fail_writes=2, error=EOFError)
+    client = make_client(FakeConnector(fake))
+    await client.start()
+    with pytest.raises(CltConnectionError):
+        await client.send([Command.RED])
+    assert await client.send([Command.GREEN]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.GREEN)]
+
+
+async def test_unexpected_error_fails_the_job_but_not_the_worker() -> None:
+    fake = FakeBleakClient(fail_writes=1, error=RuntimeError)
+    client = make_client(FakeConnector(fake))
+    await client.start()
+    with pytest.raises(CltConnectionError):
+        await client.send([Command.RED])
+    assert await client.send([Command.GREEN]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.GREEN)]
+
+
+async def test_failing_on_sent_callback_does_not_break_sending() -> None:
+    def broken(_command: Command) -> None:
+        raise ValueError("boom")
+
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake), on_sent=broken)
+    await client.start()
+    assert await client.send([Command.RED, Command.GREEN]) is True
+    assert await client.send([Command.POWER]) is True
+    await client.stop()
+    assert len(fake.writes) == 3
+
+
+async def test_failing_listener_does_not_break_sending() -> None:
+    def broken(_connected: bool) -> None:
+        raise ValueError("boom")
+
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake))
+    client.add_listener(broken)
+    await client.start()
+    assert await client.send([Command.RED]) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.RED)]
+
+
+async def test_stop_fails_queued_and_in_flight_jobs() -> None:
+    gate = asyncio.Event()  # never set: the first job hangs while connecting
+    client = make_client(FakeConnector(FakeBleakClient(), gate))
+    await client.start()
+    in_flight = asyncio.create_task(client.send([Command.RED]))
+    await run_loop()
+    queued = asyncio.create_task(client.send([Command.GREEN]))
+    await run_loop()
+    await client.stop()
+    with pytest.raises(CltConnectionError):
+        await in_flight
+    with pytest.raises(CltConnectionError):
+        await queued
+    with pytest.raises(CltConnectionError):
+        await client.send([Command.RED])
+
+
+async def test_sequence_is_not_resumed_after_a_partial_failure() -> None:
+    fake = FakeBleakClient(fail_on={1})
+    connector = FakeConnector(fake)
+    sent: list[Command] = []
+    sleeps = Sleeps()
+    client = make_client(connector, on_sent=sent.append, sleep=sleeps)
+    await client.start()
+    with pytest.raises(CltConnectionError) as info:
+        await client.send([Command.LDR, Command.LDR], sequence=True)
+    assert info.value.sent == 1
+    assert sleeps.calls[-1] == SEQUENCE_SETTLE  # settles after a failure too
+    await client.stop()
+    assert fake.writes == [encode(Command.LDR)]
+    assert sent == [Command.LDR]
+    assert connector.connects == 1
+
+
+async def test_sequence_failing_at_the_first_command_is_retried_once() -> None:
+    fake = FakeBleakClient(fail_on={0})
+    connector = FakeConnector(fake)
+    client = make_client(connector)
+    await client.start()
+    assert await client.send([Command.REGION] * 3, sequence=True) is True
+    await client.stop()
+    assert fake.writes == [encode(Command.REGION)] * 3
+    assert connector.connects == 2
+
+
+async def test_sequence_failing_twice_at_the_first_command_reports_nothing_sent() -> None:
+    client = make_client(FakeConnector(FakeBleakClient(fail_writes=2)))
+    await client.start()
+    with pytest.raises(CltConnectionError) as info:
+        await client.send([Command.LDR, Command.LDR], sequence=True)
+    assert info.value.sent == 0
+    await client.stop()
+
+
+async def test_sequence_cannot_have_a_key() -> None:
+    client = make_client(FakeConnector(FakeBleakClient()))
+    await client.start()
+    with pytest.raises(ValueError):
+        await client.send([Command.LDR], key="x", sequence=True)
+    await client.stop()
+
+
+async def test_settle_wait_follows_a_sequence_but_not_a_normal_job() -> None:
+    sleeps = Sleeps()
+    client = make_client(
+        FakeConnector(FakeBleakClient()), command_delay=0.5, sequence_settle=7.0, sleep=sleeps
+    )
+    await client.start()
+    await client.send([Command.RED])
+    await client.send([Command.GREEN])
+    assert sleeps.calls == [0.5, 0.5]
+    await client.send([Command.LDR, Command.LDR], sequence=True)
+    await client.send([Command.POWER])
+    await client.stop()
+    assert sleeps.calls == [0.5, 0.5, 0.5, 0.5, 7.0, 0.5]
+
+
+async def test_idle_timeout_disconnects_in_on_demand_mode() -> None:
+    fake = FakeBleakClient()
+    seen: list[bool] = []
+    client = make_client(FakeConnector(fake), idle_timeout=0)
+    client.add_listener(seen.append)
+    await client.start()
+    await client.send([Command.RED])
+    await run_loop()
+    assert fake.is_connected is False
+    assert client.connected is False
+    assert seen == [True, False]
+    await client.stop()
+
+
+async def test_new_send_cancels_the_idle_timer() -> None:
+    gate = asyncio.Event()
+
+    async def sleep(delay: float) -> None:
+        await gate.wait()
+
+    client = make_client(FakeConnector(FakeBleakClient()), idle_timeout=1000, sleep=sleep)
+    await client.start()
+    gate.set()
+    await client.send([Command.RED])
+    await run_loop()
+    assert client._idle_handle is not None  # armed once the queue is empty
+    gate.clear()
+    second = asyncio.create_task(client.send([Command.GREEN]))
+    await run_loop()
+    assert client._idle_handle is None  # cancelled while the job runs
+    gate.set()
+    await second
+    await run_loop()
+    assert client._idle_handle is not None
+    await client.stop()
+    assert client._idle_handle is None
 ```
 
 **Step 2: Tests laufen lassen**
@@ -1231,10 +1502,12 @@ import logging
 import time
 
 from bleak import BleakClient
-from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
-from bleak.exc import BleakError
-from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+from bleak_retry_connector import (
+    BLEAK_RETRY_EXCEPTIONS,
+    BleakClientWithServiceCache,
+    establish_connection,
+)
 
 from .protocol import CHAR_UUID, Command, encode
 
@@ -1242,19 +1515,37 @@ _LOGGER = logging.getLogger(__name__)
 
 BACKOFF_MIN = 2.0
 BACKOFF_MAX = 60.0
+# The clock only advances LDR/REGION for presses within about 1.5 s of each
+# other. Two sequences closer together than that would merge into one.
+SEQUENCE_SETTLE = 2.0
+
+# BleakError, TimeoutError, EOFError, BrokenPipeError and the errors bleak
+# backends are known to raise for a lost connection.
+_CONNECTION_ERRORS = BLEAK_RETRY_EXCEPTIONS
 
 type DeviceProvider = Callable[[], BLEDevice | None]
 type Connector = Callable[[BLEDevice, Callable[[BleakClient], None]], Awaitable[BleakClient]]
+type Sleep = Callable[[float], Awaitable[None]]
 
 
 class CltConnectionError(Exception):
-    """Raised when commands could not be delivered to the clock."""
+    """Raised when commands could not be delivered to the clock.
+
+    sent is the number of commands of the failed job that were written
+    before the error. A write that raised is not counted, but it may still
+    have reached the clock.
+    """
+
+    def __init__(self, message: str = "", sent: int = 0) -> None:
+        super().__init__(message)
+        self.sent = sent
 
 
 @dataclass
 class _Job:
     commands: list[Command]
     key: str | None
+    sequence: bool
     future: asyncio.Future[bool]
     superseded: bool = field(default=False)
 
@@ -1270,16 +1561,20 @@ class CltClient:
         command_delay: float,
         keep_connected: bool,
         idle_timeout: float = 30.0,
+        sequence_settle: float = SEQUENCE_SETTLE,
         connector: Connector | None = None,
         on_sent: Callable[[Command], None] | None = None,
+        sleep: Sleep = asyncio.sleep,
     ) -> None:
         self._name = name
         self._device_provider = device_provider
         self._delay = command_delay
         self._keep_connected = keep_connected
         self._idle_timeout = idle_timeout
+        self._settle = sequence_settle
         self._connector = connector or self._establish
         self._on_sent = on_sent
+        self._sleep = sleep
         self._client: BleakClient | None = None
         self._jobs: deque[_Job] = deque()
         self._current: _Job | None = None
@@ -1289,6 +1584,7 @@ class CltClient:
         self._reconnect_task: asyncio.Task[None] | None = None
         self._reconnect_sleeping = False
         self._idle_handle: asyncio.TimerHandle | None = None
+        self._idle_task: asyncio.Task[None] | None = None
         self._listeners: list[Callable[[bool], None]] = []
         self._backoff = BACKOFF_MIN
         self._stopping = False
@@ -1313,10 +1609,13 @@ class CltClient:
             self._schedule_reconnect(0)
 
     async def stop(self) -> None:
-        """Stop all tasks and disconnect."""
+        """Stop all tasks and disconnect.
+
+        Every pending job, queued or in flight, fails with CltConnectionError.
+        """
         self._stopping = True
         self._cancel_idle_timer()
-        tasks = [t for t in (self._worker, self._reconnect_task) if t is not None]
+        tasks = [t for t in (self._worker, self._reconnect_task, self._idle_task) if t is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1334,19 +1633,42 @@ class CltClient:
             self._reconnect_task.cancel()
         self._reconnect_task = asyncio.create_task(self._reconnect_loop(0))
 
-    async def send(self, commands: Sequence[Command], *, key: str | None = None) -> bool:
+    async def send(
+        self, commands: Sequence[Command], *, key: str | None = None, sequence: bool = False
+    ) -> bool:
         """Queue commands and wait until they are sent.
 
-        Returns False if a newer job with the same key replaced this one.
-        Raises CltConnectionError if the clock could not be reached.
+        Returns True once all commands were written. Returns False if a newer
+        job with the same key replaced this one; some of its commands may
+        already have been written by then. Jobs without a key are never
+        replaced.
+
+        A sequence job (LDR/REGION presses that only count when they follow
+        each other quickly) is never resumed after a failure: once at least
+        one of its commands was written, an error raises CltConnectionError
+        with sent set to the number of written commands, so the caller can
+        correct its assumed state. Failing before the first write is retried
+        like any other job. After a sequence job the worker pauses for the
+        settle time so that the next job does not merge with it. A sequence
+        job cannot have a key.
+
+        Any other job is resumed after an error: the connection is
+        re-established once and the failed command is written again, which can
+        repeat a command whose write raised but still reached the clock. The
+        retry budget is one per job, not one per command.
+
+        Raises CltConnectionError if the clock could not be reached. Cancelling
+        the caller does not remove a queued job: it is still sent.
         """
         if self._stopping:
             raise CltConnectionError("client stopped")
+        if sequence and key is not None:
+            raise ValueError("a sequence job cannot have a key")
         if key is not None:
             for job in (*self._jobs, self._current):
                 if job is not None and job.key == key:
                     job.superseded = True
-        job = _Job(list(commands), key, asyncio.get_running_loop().create_future())
+        job = _Job(list(commands), key, sequence, asyncio.get_running_loop().create_future())
         self._jobs.append(job)
         self._cancel_idle_timer()
         self._wakeup.set()
@@ -1368,8 +1690,16 @@ class CltClient:
                     self._resolve(job, await self._execute(job))
                 except CltConnectionError as err:
                     self._resolve_error(job, err)
+                except asyncio.CancelledError:
+                    self._resolve_error(job, CltConnectionError("client stopped"))
+                    raise
+                except Exception as err:  # noqa: BLE001 - the worker must survive
+                    _LOGGER.exception("%s: unexpected error while sending", self._name)
+                    self._resolve_error(job, CltConnectionError(str(err)))
                 finally:
                     self._current = None
+                if job.sequence:
+                    await self._sleep(self._settle)
             self._arm_idle_timer()
 
     async def _execute(self, job: _Job) -> bool:
@@ -1381,20 +1711,32 @@ class CltClient:
             command = job.commands[index]
             try:
                 client = await self._ensure_connected()
+                if job.superseded:  # replaced while connecting
+                    return False
                 await client.write_gatt_char(CHAR_UUID, encode(command), response=False)
-            except (BleakError, TimeoutError, CltConnectionError) as err:
+            except (*_CONNECTION_ERRORS, CltConnectionError) as err:
+                if job.sequence and index > 0:
+                    await self._drop_connection()
+                    raise CltConnectionError(str(err), sent=index) from err
                 if retried:
-                    raise CltConnectionError(str(err)) from err
+                    raise CltConnectionError(str(err), sent=index) from err
                 retried = True
                 _LOGGER.debug("%s: write failed (%s), reconnecting", self._name, err)
                 await self._drop_connection()
                 continue
             self.history.append((time.time(), command.name))
-            if self._on_sent is not None:
-                self._on_sent(command)
+            self._call_on_sent(command)
             index += 1
-            await asyncio.sleep(self._delay)
+            await self._sleep(self._delay)
         return True
+
+    def _call_on_sent(self, command: Command) -> None:
+        if self._on_sent is None:
+            return
+        try:
+            self._on_sent(command)
+        except Exception:
+            _LOGGER.exception("%s: on_sent callback failed", self._name)
 
     @staticmethod
     def _resolve(job: _Job, result: bool) -> None:
@@ -1428,12 +1770,8 @@ class CltClient:
                 raise CltConnectionError(f"{self._name} is not in range")
             try:
                 client = await self._connector(device, self._on_disconnect)
-            except (BleakError, TimeoutError) as err:
+            except _CONNECTION_ERRORS as err:
                 raise CltConnectionError(str(err)) from err
-            try:
-                await client.start_notify(CHAR_UUID, self._on_notify)
-            except (BleakError, TimeoutError) as err:
-                _LOGGER.debug("%s: notifications unavailable: %s", self._name, err)
             self._client = client
             self._backoff = BACKOFF_MIN
             _LOGGER.info("%s: connected", self._name)
@@ -1446,9 +1784,10 @@ class CltClient:
             return
         try:
             await client.disconnect()
-        except (BleakError, TimeoutError) as err:
+        except _CONNECTION_ERRORS as err:
             _LOGGER.debug("%s: disconnect failed: %s", self._name, err)
-        self._notify_listeners(False)
+        finally:
+            self._notify_listeners(False)
 
     def _on_disconnect(self, client: BleakClient) -> None:
         if client is not self._client:
@@ -1473,19 +1812,21 @@ class CltClient:
                 self._reconnect_sleeping = False
             try:
                 await self._ensure_connected()
-            except CltConnectionError as err:
+            except (CltConnectionError, *_CONNECTION_ERRORS) as err:
                 self._backoff = min(self._backoff * 2, BACKOFF_MAX)
                 delay = self._backoff
                 _LOGGER.debug("%s: reconnect failed (%s), next try in %ss", self._name, err, delay)
 
     def _arm_idle_timer(self) -> None:
-        if self._keep_connected or self._stopping:
+        if self._keep_connected or self._stopping or not self.connected:
             return
         self._cancel_idle_timer()
         loop = asyncio.get_running_loop()
-        self._idle_handle = loop.call_later(
-            self._idle_timeout, lambda: asyncio.ensure_future(self._drop_connection())
-        )
+        self._idle_handle = loop.call_later(self._idle_timeout, self._on_idle)
+
+    def _on_idle(self) -> None:
+        self._idle_handle = None
+        self._idle_task = asyncio.create_task(self._drop_connection(), name=f"clt {self._name} idle")
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_handle is not None:
@@ -1494,14 +1835,23 @@ class CltClient:
 
     def _notify_listeners(self, connected: bool) -> None:
         for listener in list(self._listeners):
-            listener(connected)
-
-    def _on_notify(self, _char: BleakGATTCharacteristic, data: bytearray) -> None:
-        _LOGGER.debug("%s: notification %s", self._name, bytes(data).hex(" "))
+            try:
+                listener(connected)
+            except Exception:
+                _LOGGER.exception("%s: connection listener failed", self._name)
 ```
 
-Hinweis zu `test_listeners_see_connection_changes`: `stop()` ruft `_drop_connection()`, das `False`
-meldet. Der Idle-Timer ist bei `idle_timeout=30` noch nicht abgelaufen, `stop()` räumt ihn ab.
+Hinweise zum Verhalten:
+
+- `test_listeners_see_connection_changes`: `stop()` ruft `_drop_connection()`, das `False` meldet. Der
+  Idle-Timer ist bei `idle_timeout=30` noch nicht abgelaufen, `stop()` räumt ihn ab.
+- Jobs mit gleichem `key` verdrängen sich; Jobs ohne `key` werden nie verdrängt oder abgeschnitten.
+- `sequence=True` (LDR/REGION-Doppeldruck) wird nach einem Fehler bei Index > 0 nicht fortgesetzt:
+  `CltConnectionError.sent` nennt die geschriebenen Befehle, der Coordinator korrigiert damit den
+  angenommenen Zustand. Danach wartet der Worker `SEQUENCE_SETTLE` (2 s), damit zwei Sequenzen nicht
+  zu einer verschmelzen (die Uhr wertet nur Tastendrücke innerhalb von ca. 1,5 s als zusammengehörig).
+- `sleep` ist injizierbar, damit Tests Verzögerungen aufzeichnen statt zu warten. Die Uhr sendet nie
+  Notifications, deshalb gibt es kein `start_notify`.
 
 **Step 4: Tests laufen lassen**
 
@@ -1993,6 +2343,7 @@ from custom_components.clt_wortuhr.const import (
     CONF_INITIAL_REGION,
     DOMAIN,
 )
+from custom_components.clt_wortuhr.client import CltConnectionError
 from custom_components.clt_wortuhr.protocol import SERVICE_UUID, Command
 
 ADDRESS = "AA:BB:CC:DD:EE:01"
@@ -2037,6 +2388,10 @@ class FakeClient:
         self.sent: list[Command] = []
         self.on_sent = on_sent
         self.connected = True
+        # Fail the next send once after this many commands (None: never). A value
+        # equal to the number of commands fails after the last one.
+        self.fail_after: int | None = None
+        self.calls: list[tuple[list[Command], str | None, bool]] = []
         self.history: deque[tuple[float, str]] = deque(maxlen=20)
         self._listeners: list[Callable[[bool], None]] = []
 
@@ -2058,10 +2413,18 @@ class FakeClient:
         for listener in list(self._listeners):
             listener(connected)
 
-    async def send(self, commands: Sequence[Command], *, key: str | None = None) -> bool:
-        for command in commands:
+    async def send(
+        self, commands: Sequence[Command], *, key: str | None = None, sequence: bool = False
+    ) -> bool:
+        self.calls.append((list(commands), key, sequence))
+        limit, self.fail_after = self.fail_after, None
+        for index, command in enumerate(commands):
+            if limit is not None and index >= limit:
+                raise CltConnectionError("link lost", sent=index)
             self.sent.append(command)
             self.on_sent(command)
+        if limit is not None:
+            raise CltConnectionError("link lost", sent=len(commands))
         return True
 
 
@@ -2136,6 +2499,8 @@ from unittest.mock import patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.clt_wortuhr.const import DOMAIN
@@ -2173,6 +2538,7 @@ async def test_set_ldr_presses_twice(
     device = setup_entry.runtime_data
     await device.async_set_ldr(True)
     assert fake_clients[0].sent == [Command.LDR, Command.LDR]
+    assert fake_clients[0].calls == [([Command.LDR, Command.LDR], None, True)]
     assert device.state.ldr is True
     await device.async_set_ldr(True)
     assert fake_clients[0].sent == [Command.LDR, Command.LDR]
@@ -2184,7 +2550,43 @@ async def test_set_region_counts_presses(
     device = setup_entry.runtime_data
     await device.async_set_region("DE_SW")
     assert fake_clients[0].sent == [Command.REGION, Command.REGION]
+    assert fake_clients[0].calls == [([Command.REGION, Command.REGION], None, True)]
     assert device.state.region == "DE_SW"
+
+
+async def test_failed_ldr_sequence_keeps_state_when_it_did_not_switch(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device = setup_entry.runtime_data
+    fake_clients[0].fail_after = 1
+    with pytest.raises(HomeAssistantError):
+        await device.async_set_ldr(True)
+    assert fake_clients[0].sent == [Command.LDR]
+    assert device.state.ldr is False
+
+
+async def test_failed_ldr_sequence_toggles_state_when_both_presses_were_sent(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device = setup_entry.runtime_data
+    fake_clients[0].fail_after = 2
+    with pytest.raises(HomeAssistantError):
+        await device.async_set_ldr(True)
+    assert device.state.ldr is True
+
+
+async def test_failed_region_sequence_advances_by_the_effective_presses(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device = setup_entry.runtime_data
+    fake_clients[0].fail_after = 1  # only the press that shows the region
+    with pytest.raises(HomeAssistantError):
+        await device.async_set_region("CH")
+    assert device.state.region == "DE"
+    fake_clients[0].fail_after = 3  # one showing press, two advancing presses
+    with pytest.raises(HomeAssistantError):
+        await device.async_set_region("CH")
+    assert device.state.region == "DE_BA"
 
 
 async def test_set_level_switches_ldr_to_manual_first(
@@ -2246,7 +2648,7 @@ from .const import (
     DEFAULT_KEEP_CONNECTED,
     DOMAIN,
 )
-from .protocol import Command
+from .protocol import REGIONS, Command
 from .state import ClockState, apply, plan_ldr, plan_level, plan_region
 
 _LOGGER = logging.getLogger(__name__)
@@ -2321,13 +2723,26 @@ class CltDevice:
         self._listeners.append(listener)
         return lambda: self._listeners.remove(listener)
 
-    async def async_send(self, commands: Sequence[Command], *, key: str | None = None) -> bool:
-        """Send commands; raise HomeAssistantError if the clock is unreachable."""
+    async def async_send(
+        self,
+        commands: Sequence[Command],
+        *,
+        key: str | None = None,
+        sequence: bool = False,
+        on_failure: Callable[[CltConnectionError], None] | None = None,
+    ) -> bool:
+        """Send commands; raise HomeAssistantError if the clock is unreachable.
+
+        on_failure runs before the error is raised and can correct the assumed
+        state for a sequence that was cut off (err.sent commands were written).
+        """
         if not commands:
             return True
         try:
-            return await self.client.send(commands, key=key)
+            return await self.client.send(commands, key=key, sequence=sequence)
         except CltConnectionError as err:
+            if on_failure is not None:
+                on_failure(err)
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="send_failed",
@@ -2339,7 +2754,7 @@ class CltDevice:
 
         BRIGHTER and DARKER only work with manual brightness, so an automatic
         light sensor is switched to manual first. That switch runs as its own
-        locked job without a key: a later brightness change may replace the
+        locked sequence job without a key: a later brightness change may replace the
         DARKER/BRIGHTER run, but must never cut the LDR double press in half.
         """
         await self.async_set_ldr(False)
@@ -2350,13 +2765,30 @@ class CltDevice:
     async def async_set_ldr(self, target: bool) -> None:
         """Switch the light sensor to automatic (True) or manual (False)."""
         async with self._sequence_lock:
-            if await self.async_send(plan_ldr(current=self.state.ldr, target=target)):
+
+            def failed(err: CltConnectionError) -> None:
+                # The second press is the one that switches.
+                if err.sent >= 2:
+                    self._set_state(replace(self.state, ldr=not self.state.ldr))
+
+            if await self.async_send(
+                plan_ldr(current=self.state.ldr, target=target), sequence=True, on_failure=failed
+            ):
                 self._set_state(replace(self.state, ldr=target))
 
     async def async_set_region(self, target: str) -> None:
         """Move the REGION setting to target, one of protocol.REGIONS."""
         async with self._sequence_lock:
-            if await self.async_send(plan_region(current=self.state.region, target=target)):
+
+            def failed(err: CltConnectionError) -> None:
+                # The first press only shows the region, each further one advances it.
+                advanced = max(0, err.sent - 1)
+                index = (REGIONS.index(self.state.region) + advanced) % len(REGIONS)
+                self._set_state(replace(self.state, region=REGIONS[index]))
+
+            if await self.async_send(
+                plan_region(current=self.state.region, target=target), sequence=True, on_failure=failed
+            ):
                 self._set_state(replace(self.state, region=target))
 
     @callback
