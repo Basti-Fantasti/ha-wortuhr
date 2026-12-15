@@ -21,7 +21,11 @@ class FakeBleakClient:
         fail_writes: int = 0,
         fail_on: set[int] | None = None,
         error: type[Exception] = BleakError,
+        log: list[str] | None = None,
+        disconnect_gate: asyncio.Event | None = None,
     ) -> None:
+        self.log = log if log is not None else []
+        self.disconnect_gate = disconnect_gate
         self.writes: list[bytes] = []
         self.is_connected = True
         self.fail_writes = fail_writes
@@ -38,7 +42,11 @@ class FakeBleakClient:
         self.writes.append(data)
 
     async def disconnect(self) -> None:
+        self.log.append("disconnect-start")
+        if self.disconnect_gate is not None:
+            await self.disconnect_gate.wait()
         self.is_connected = False
+        self.log.append("disconnect-end")
 
 
 class FakeConnector:
@@ -53,6 +61,7 @@ class FakeConnector:
         if self.gate is not None:
             await self.gate.wait()
         self.connects += 1
+        self.client.log.append("connect")
         self.client.is_connected = True
         return self.client
 
@@ -393,3 +402,70 @@ async def test_new_send_cancels_the_idle_timer() -> None:
     assert client._idle_handle is not None
     await client.stop()
     assert client._idle_handle is None
+
+
+async def test_stop_after_the_last_press_of_a_sequence_reports_both_sent() -> None:
+    block = asyncio.Event()  # never set
+    calls: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        calls.append(delay)
+        if len(calls) == 2:  # the delay after the second press
+            await block.wait()
+
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake), command_delay=0.1, sleep=sleep)
+    await client.start()
+    job = asyncio.create_task(client.send([Command.LDR, Command.LDR], sequence=True))
+    await run_loop()
+    await client.stop()
+    with pytest.raises(CltConnectionError) as info:
+        await job
+    assert info.value.sent == 2
+    assert len(fake.writes) == 2
+
+
+async def test_unexpected_error_in_a_sequence_reports_the_sent_count() -> None:
+    fake = FakeBleakClient(fail_on={1}, error=RuntimeError)
+    client = make_client(FakeConnector(fake))
+    await client.start()
+    with pytest.raises(CltConnectionError) as info:
+        await client.send([Command.LDR, Command.LDR], sequence=True)
+    assert info.value.sent == 1
+    await client.stop()
+
+
+async def test_send_during_idle_disconnect_waits_for_the_disconnect_to_end() -> None:
+    log: list[str] = []
+    release = asyncio.Event()
+    fake = FakeBleakClient(log=log, disconnect_gate=release)
+    connector = FakeConnector(fake)
+    client = make_client(connector, idle_timeout=0)
+    await client.start()
+    await client.send([Command.RED])
+    await run_loop()
+    assert log == ["connect", "disconnect-start"]  # idle disconnect is running
+    second = asyncio.create_task(client.send([Command.GREEN]))
+    await run_loop()
+    assert connector.connects == 1  # must not connect while the old link closes
+    release.set()
+    assert await second is True
+    assert log[:4] == ["connect", "disconnect-start", "disconnect-end", "connect"]
+    await client.stop()
+
+
+async def test_stop_lets_a_running_idle_disconnect_finish() -> None:
+    log: list[str] = []
+    release = asyncio.Event()
+    fake = FakeBleakClient(log=log, disconnect_gate=release)
+    client = make_client(FakeConnector(fake), idle_timeout=0)
+    await client.start()
+    await client.send([Command.RED])
+    await run_loop()
+    assert log == ["connect", "disconnect-start"]
+    stopping = asyncio.create_task(client.stop())
+    await run_loop()
+    assert not stopping.done()  # waits for the disconnect
+    release.set()
+    await stopping
+    assert log == ["connect", "disconnect-start", "disconnect-end"]

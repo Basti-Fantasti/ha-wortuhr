@@ -61,6 +61,7 @@ class _Job:
     sequence: bool
     future: asyncio.Future[bool]
     superseded: bool = field(default=False)
+    sent: int = 0  # commands written so far
 
 
 class CltClient:
@@ -128,10 +129,13 @@ class CltClient:
         """
         self._stopping = True
         self._cancel_idle_timer()
-        tasks = [t for t in (self._worker, self._reconnect_task, self._idle_task) if t is not None]
+        tasks = [t for t in (self._worker, self._reconnect_task) if t is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self._idle_task is not None:
+            # Not cancelled: a disconnect that is already running must finish.
+            await asyncio.gather(self._idle_task, return_exceptions=True)
         while self._jobs:
             self._resolve_error(self._jobs.popleft(), CltConnectionError("client stopped"))
         await self._drop_connection()
@@ -204,11 +208,11 @@ class CltClient:
                 except CltConnectionError as err:
                     self._resolve_error(job, err)
                 except asyncio.CancelledError:
-                    self._resolve_error(job, CltConnectionError("client stopped"))
+                    self._resolve_error(job, CltConnectionError("client stopped", sent=job.sent))
                     raise
                 except Exception as err:  # noqa: BLE001 - the worker must survive
                     _LOGGER.exception("%s: unexpected error while sending", self._name)
-                    self._resolve_error(job, CltConnectionError(str(err)))
+                    self._resolve_error(job, CltConnectionError(str(err), sent=job.sent))
                 finally:
                     self._current = None
                 if job.sequence:
@@ -230,13 +234,14 @@ class CltClient:
             except (*_CONNECTION_ERRORS, CltConnectionError) as err:
                 if job.sequence and index > 0:
                     await self._drop_connection()
-                    raise CltConnectionError(str(err), sent=index) from err
+                    raise CltConnectionError(str(err), sent=job.sent) from err
                 if retried:
-                    raise CltConnectionError(str(err), sent=index) from err
+                    raise CltConnectionError(str(err), sent=job.sent) from err
                 retried = True
                 _LOGGER.debug("%s: write failed (%s), reconnecting", self._name, err)
                 await self._drop_connection()
                 continue
+            job.sent += 1
             self.history.append((time.time(), command.name))
             self._call_on_sent(command)
             index += 1
@@ -292,6 +297,11 @@ class CltClient:
             return client
 
     async def _drop_connection(self) -> None:
+        """Close the link; a new connect waits until it is closed."""
+        async with self._conn_lock:
+            await self._drop_locked()
+
+    async def _drop_locked(self) -> None:
         client, self._client = self._client, None
         if client is None:
             return
@@ -320,7 +330,7 @@ class CltClient:
         while not self._stopping and not self.connected:
             self._reconnect_sleeping = True
             try:
-                await asyncio.sleep(delay)
+                await self._sleep(delay)
             finally:
                 self._reconnect_sleeping = False
             try:
@@ -339,7 +349,13 @@ class CltClient:
 
     def _on_idle(self) -> None:
         self._idle_handle = None
-        self._idle_task = asyncio.create_task(self._drop_connection(), name=f"clt {self._name} idle")
+        self._idle_task = asyncio.create_task(self._idle_disconnect(), name=f"clt {self._name} idle")
+
+    async def _idle_disconnect(self) -> None:
+        async with self._conn_lock:
+            if self._jobs or self._current is not None:
+                return  # work arrived while waiting for the lock
+            await self._drop_locked()
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_handle is not None:

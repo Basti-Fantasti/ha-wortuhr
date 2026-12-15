@@ -1103,7 +1103,11 @@ class FakeBleakClient:
         fail_writes: int = 0,
         fail_on: set[int] | None = None,
         error: type[Exception] = BleakError,
+        log: list[str] | None = None,
+        disconnect_gate: asyncio.Event | None = None,
     ) -> None:
+        self.log = log if log is not None else []
+        self.disconnect_gate = disconnect_gate
         self.writes: list[bytes] = []
         self.is_connected = True
         self.fail_writes = fail_writes
@@ -1120,7 +1124,11 @@ class FakeBleakClient:
         self.writes.append(data)
 
     async def disconnect(self) -> None:
+        self.log.append("disconnect-start")
+        if self.disconnect_gate is not None:
+            await self.disconnect_gate.wait()
         self.is_connected = False
+        self.log.append("disconnect-end")
 
 
 class FakeConnector:
@@ -1135,6 +1143,7 @@ class FakeConnector:
         if self.gate is not None:
             await self.gate.wait()
         self.connects += 1
+        self.client.log.append("connect")
         self.client.is_connected = True
         return self.client
 
@@ -1475,6 +1484,73 @@ async def test_new_send_cancels_the_idle_timer() -> None:
     assert client._idle_handle is not None
     await client.stop()
     assert client._idle_handle is None
+
+
+async def test_stop_after_the_last_press_of_a_sequence_reports_both_sent() -> None:
+    block = asyncio.Event()  # never set
+    calls: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        calls.append(delay)
+        if len(calls) == 2:  # the delay after the second press
+            await block.wait()
+
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake), command_delay=0.1, sleep=sleep)
+    await client.start()
+    job = asyncio.create_task(client.send([Command.LDR, Command.LDR], sequence=True))
+    await run_loop()
+    await client.stop()
+    with pytest.raises(CltConnectionError) as info:
+        await job
+    assert info.value.sent == 2
+    assert len(fake.writes) == 2
+
+
+async def test_unexpected_error_in_a_sequence_reports_the_sent_count() -> None:
+    fake = FakeBleakClient(fail_on={1}, error=RuntimeError)
+    client = make_client(FakeConnector(fake))
+    await client.start()
+    with pytest.raises(CltConnectionError) as info:
+        await client.send([Command.LDR, Command.LDR], sequence=True)
+    assert info.value.sent == 1
+    await client.stop()
+
+
+async def test_send_during_idle_disconnect_waits_for_the_disconnect_to_end() -> None:
+    log: list[str] = []
+    release = asyncio.Event()
+    fake = FakeBleakClient(log=log, disconnect_gate=release)
+    connector = FakeConnector(fake)
+    client = make_client(connector, idle_timeout=0)
+    await client.start()
+    await client.send([Command.RED])
+    await run_loop()
+    assert log == ["connect", "disconnect-start"]  # idle disconnect is running
+    second = asyncio.create_task(client.send([Command.GREEN]))
+    await run_loop()
+    assert connector.connects == 1  # must not connect while the old link closes
+    release.set()
+    assert await second is True
+    assert log[:4] == ["connect", "disconnect-start", "disconnect-end", "connect"]
+    await client.stop()
+
+
+async def test_stop_lets_a_running_idle_disconnect_finish() -> None:
+    log: list[str] = []
+    release = asyncio.Event()
+    fake = FakeBleakClient(log=log, disconnect_gate=release)
+    client = make_client(FakeConnector(fake), idle_timeout=0)
+    await client.start()
+    await client.send([Command.RED])
+    await run_loop()
+    assert log == ["connect", "disconnect-start"]
+    stopping = asyncio.create_task(client.stop())
+    await run_loop()
+    assert not stopping.done()  # waits for the disconnect
+    release.set()
+    await stopping
+    assert log == ["connect", "disconnect-start", "disconnect-end"]
 ```
 
 **Step 2: Tests laufen lassen**
@@ -1548,6 +1624,7 @@ class _Job:
     sequence: bool
     future: asyncio.Future[bool]
     superseded: bool = field(default=False)
+    sent: int = 0  # commands written so far
 
 
 class CltClient:
@@ -1615,10 +1692,13 @@ class CltClient:
         """
         self._stopping = True
         self._cancel_idle_timer()
-        tasks = [t for t in (self._worker, self._reconnect_task, self._idle_task) if t is not None]
+        tasks = [t for t in (self._worker, self._reconnect_task) if t is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self._idle_task is not None:
+            # Not cancelled: a disconnect that is already running must finish.
+            await asyncio.gather(self._idle_task, return_exceptions=True)
         while self._jobs:
             self._resolve_error(self._jobs.popleft(), CltConnectionError("client stopped"))
         await self._drop_connection()
@@ -1691,11 +1771,11 @@ class CltClient:
                 except CltConnectionError as err:
                     self._resolve_error(job, err)
                 except asyncio.CancelledError:
-                    self._resolve_error(job, CltConnectionError("client stopped"))
+                    self._resolve_error(job, CltConnectionError("client stopped", sent=job.sent))
                     raise
                 except Exception as err:  # noqa: BLE001 - the worker must survive
                     _LOGGER.exception("%s: unexpected error while sending", self._name)
-                    self._resolve_error(job, CltConnectionError(str(err)))
+                    self._resolve_error(job, CltConnectionError(str(err), sent=job.sent))
                 finally:
                     self._current = None
                 if job.sequence:
@@ -1717,13 +1797,14 @@ class CltClient:
             except (*_CONNECTION_ERRORS, CltConnectionError) as err:
                 if job.sequence and index > 0:
                     await self._drop_connection()
-                    raise CltConnectionError(str(err), sent=index) from err
+                    raise CltConnectionError(str(err), sent=job.sent) from err
                 if retried:
-                    raise CltConnectionError(str(err), sent=index) from err
+                    raise CltConnectionError(str(err), sent=job.sent) from err
                 retried = True
                 _LOGGER.debug("%s: write failed (%s), reconnecting", self._name, err)
                 await self._drop_connection()
                 continue
+            job.sent += 1
             self.history.append((time.time(), command.name))
             self._call_on_sent(command)
             index += 1
@@ -1779,6 +1860,11 @@ class CltClient:
             return client
 
     async def _drop_connection(self) -> None:
+        """Close the link; a new connect waits until it is closed."""
+        async with self._conn_lock:
+            await self._drop_locked()
+
+    async def _drop_locked(self) -> None:
         client, self._client = self._client, None
         if client is None:
             return
@@ -1807,7 +1893,7 @@ class CltClient:
         while not self._stopping and not self.connected:
             self._reconnect_sleeping = True
             try:
-                await asyncio.sleep(delay)
+                await self._sleep(delay)
             finally:
                 self._reconnect_sleeping = False
             try:
@@ -1826,7 +1912,13 @@ class CltClient:
 
     def _on_idle(self) -> None:
         self._idle_handle = None
-        self._idle_task = asyncio.create_task(self._drop_connection(), name=f"clt {self._name} idle")
+        self._idle_task = asyncio.create_task(self._idle_disconnect(), name=f"clt {self._name} idle")
+
+    async def _idle_disconnect(self) -> None:
+        async with self._conn_lock:
+            if self._jobs or self._current is not None:
+                return  # work arrived while waiting for the lock
+            await self._drop_locked()
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_handle is not None:
@@ -1850,6 +1942,9 @@ Hinweise zum Verhalten:
   `CltConnectionError.sent` nennt die geschriebenen Befehle, der Coordinator korrigiert damit den
   angenommenen Zustand. Danach wartet der Worker `SEQUENCE_SETTLE` (2 s), damit zwei Sequenzen nicht
   zu einer verschmelzen (die Uhr wertet nur Tastendrücke innerhalb von ca. 1,5 s als zusammengehörig).
+- `sent` zählt pro Job jeden erfolgreich geschriebenen Befehl und bleibt auch bei Abbruch (`stop()`) oder
+  unerwartetem Fehler erhalten. Ein Disconnect (Idle-Timeout) läuft unter `_conn_lock`: ein neuer Job
+  verbindet erst, wenn die alte Verbindung geschlossen ist, und `stop()` wartet darauf.
 - `sleep` ist injizierbar, damit Tests Verzögerungen aufzeichnen statt zu warten. Die Uhr sendet nie
   Notifications, deshalb gibt es kein `start_notify`.
 
