@@ -13,6 +13,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN
 from .coordinator import STORAGE_VERSION, CltDevice, storage_key
+from .frontend import async_register_frontend
 from .services import async_register_services
 
 PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.LIGHT, Platform.SELECT, Platform.SWITCH]
@@ -23,8 +24,9 @@ type CltConfigEntry = ConfigEntry[CltDevice]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up services once for all clocks."""
+    """Set up services and frontend once for all clocks."""
     async_register_services(hass)
+    await async_register_frontend(hass)
     return True
 
 

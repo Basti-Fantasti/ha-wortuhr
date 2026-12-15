@@ -7829,11 +7829,20 @@ git commit -m "Add visual card editor"
 **Step 1: Failing Test schreiben**
 
 ```python
-"""The card bundle must ship with the integration."""
+"""The card bundle must ship with the integration and be served once."""
 
+import hashlib
+import logging
 from pathlib import Path
+import re
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from custom_components.clt_wortuhr.const import FRONTEND_FILE
+from homeassistant.core import HomeAssistant
+import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.clt_wortuhr import frontend
+from custom_components.clt_wortuhr.const import FRONTEND_FILE, FRONTEND_URL
 
 WWW = Path(__file__).parents[2] / "custom_components" / "clt_wortuhr" / "www"
 
@@ -7845,12 +7854,70 @@ def test_bundle_exists_and_defines_cards() -> None:
     assert "clt-wortuhr-card-editor" in bundle
 
 
-async def test_setup_without_frontend_does_not_fail(hass, setup_entry) -> None:
+async def test_setup_without_frontend_does_not_fail(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
     assert setup_entry.state.name == "LOADED"
+    assert frontend.DATA_FRONTEND_REGISTERED not in hass.data
+
+
+async def test_setup_registers_frontend(hass: HomeAssistant, fake_clients) -> None:
+    with patch("custom_components.clt_wortuhr.async_register_frontend", AsyncMock()) as register:
+        from custom_components.clt_wortuhr import async_setup
+
+        assert await async_setup(hass, {})
+    register.assert_awaited_once_with(hass)
+
+
+@pytest.fixture
+def http(hass: HomeAssistant) -> MagicMock:
+    """Stand-in for the http component, with the frontend marked as loaded."""
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    hass.config.components.add("frontend")
+    return hass.http
+
+
+async def test_registers_bundle_once_with_content_hash(hass: HomeAssistant, http: MagicMock) -> None:
+    with patch("homeassistant.components.frontend.add_extra_js_url") as add_url:
+        await frontend.async_register_frontend(hass)
+        await frontend.async_register_frontend(hass)
+
+    http.async_register_static_paths.assert_awaited_once()
+    (config,) = http.async_register_static_paths.await_args.args[0]
+    assert config.url_path == FRONTEND_URL
+    assert Path(config.path) == WWW / FRONTEND_FILE
+    assert config.cache_headers is True
+
+    add_url.assert_called_once()
+    url = add_url.call_args.args[1]
+    assert re.fullmatch(r"/clt_wortuhr/clt-wortuhr-cards\.js\?v=[0-9a-f]{8}", url)
+    digest = hashlib.sha256((WWW / FRONTEND_FILE).read_bytes()).hexdigest()[:8]
+    assert url.endswith(f"?v={digest}")
+
+
+async def test_missing_bundle_logs_warning(
+    hass: HomeAssistant, http: MagicMock, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with (
+        patch.object(frontend, "BUNDLE_PATH", tmp_path / FRONTEND_FILE),
+        patch("homeassistant.components.frontend.add_extra_js_url") as add_url,
+        caplog.at_level(logging.WARNING),
+    ):
+        await frontend.async_register_frontend(hass)
+
+    assert "bundle" in caplog.text
+    http.async_register_static_paths.assert_not_awaited()
+    add_url.assert_not_called()
+    assert frontend.DATA_FRONTEND_REGISTERED not in hass.data
 ```
 
-**Step 2: Test laufen lassen** → der erste Test PASS (Bundle aus Task 19–21), der zweite PASS.
-Die Tests sichern ab, dass das Bundle eingecheckt bleibt und `async_setup` ohne geladenes `frontend` nicht scheitert.
+**Step 2: Test laufen lassen**
+
+Run: `.\tools\run-tests.ps1 -q tests/ha/test_frontend.py`
+Expected: FAIL beim Sammeln, `ImportError: cannot import name 'frontend'`.
+
+Die Tests sichern ab: Das Bundle bleibt eingecheckt, `async_setup` scheitert ohne `frontend` nicht, der statische Pfad
+und die URL mit Inhalts-Hash (`?v=` + 8 Hex-Zeichen aus SHA-256) werden genau einmal registriert, ein fehlendes Bundle
+führt nur zu einer Warnung. Der Hash statt der Integrationsversion sorgt dafür, dass Browser trotz Cache-Headern ein
+geändertes Bundle laden.
 
 **Step 3: `frontend.py`**
 
@@ -7859,25 +7926,51 @@ Die Tests sichern ab, dass das Bundle eingecheckt bleibt und `async_setup` ohne 
 
 from __future__ import annotations
 
+import hashlib
+import logging
 from pathlib import Path
 
 from homeassistant.core import HomeAssistant
-from homeassistant.loader import async_get_integration
 
 from .const import DOMAIN, FRONTEND_FILE, FRONTEND_URL
 
+_LOGGER = logging.getLogger(__name__)
+
+BUNDLE_PATH = Path(__file__).parent / "www" / FRONTEND_FILE
+DATA_FRONTEND_REGISTERED = f"{DOMAIN}_frontend_registered"
+
+
+def _bundle_hash(path: Path) -> str | None:
+    """Return a short content hash of the bundle, None if it cannot be read."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+    except OSError:
+        return None
+
 
 async def async_register_frontend(hass: HomeAssistant) -> None:
-    """Expose www/ and add the bundle to every dashboard."""
-    if hass.http is None or "frontend" not in hass.config.components:
+    """Serve www/ and add the bundle to every dashboard, once per HA run.
+
+    The content hash in the URL makes browsers load a changed bundle despite
+    the long cache headers. Without http or frontend, or without the bundle,
+    the integration still works; only the cards are missing.
+    """
+    if hass.data.get(DATA_FRONTEND_REGISTERED):
         return
+    if getattr(hass, "http", None) is None or "frontend" not in hass.config.components:
+        _LOGGER.debug("Frontend not loaded, dashboard cards are not registered")
+        return
+    version = await hass.async_add_executor_job(_bundle_hash, BUNDLE_PATH)
+    if version is None:
+        _LOGGER.warning("Card bundle %s is missing, dashboard cards are not available", BUNDLE_PATH)
+        return
+    hass.data[DATA_FRONTEND_REGISTERED] = True
+
     from homeassistant.components.frontend import add_extra_js_url
     from homeassistant.components.http import StaticPathConfig
 
-    integration = await async_get_integration(hass, DOMAIN)
-    path = Path(__file__).parent / "www" / FRONTEND_FILE
-    await hass.http.async_register_static_paths([StaticPathConfig(FRONTEND_URL, str(path), True)])
-    add_extra_js_url(hass, f"{FRONTEND_URL}?v={integration.version}")
+    await hass.http.async_register_static_paths([StaticPathConfig(FRONTEND_URL, str(BUNDLE_PATH), True)])
+    add_extra_js_url(hass, f"{FRONTEND_URL}?v={version}")
 ```
 
 **Step 4: `__init__.py` – `async_setup` ergänzen**
@@ -7896,7 +7989,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 **Step 5: Gesamtlauf**
 
 Run: `.\tools\run-tests.ps1 -q`
-Expected: alle PASS
+Expected: alle PASS (249)
 
 **Step 6: Commit**
 
