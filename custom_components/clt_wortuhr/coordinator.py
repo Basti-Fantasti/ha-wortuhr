@@ -12,8 +12,8 @@ from bleak.backends.device import BLEDevice
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_ADDRESS
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import CONF_ADDRESS, EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.storage import Store
 
@@ -70,6 +70,8 @@ class CltDevice:
         # Whether the clock was advertising when last checked (on-demand availability).
         self._present = False
         self._listeners: list[Callable[[], None]] = []
+        # Removes the Home Assistant stop listener; None once it fired.
+        self._unsub_hass_stop: CALLBACK_TYPE | None = None
         # LDR and REGION sequences are planned from the assumed state, so they
         # must not overlap: a second plan would start from a stale value.
         self._sequence_lock = asyncio.Lock()
@@ -92,6 +94,11 @@ class CltDevice:
         # Stops the client if the setup fails later on. stop() is idempotent, so
         # the regular unload path may stop it first.
         self.entry.async_on_unload(self.client.stop)
+        # Home Assistant does not unload config entries when it shuts down.
+        self._unsub_hass_stop = self.hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, self._async_on_hass_stop
+        )
+        self.entry.async_on_unload(self._remove_hass_stop_listener)
         self._present = bluetooth.async_address_present(self.hass, self.address, connectable=True)
         self.entry.async_on_unload(
             bluetooth.async_register_callback(
@@ -288,6 +295,21 @@ class CltDevice:
             ) from err
 
     # -------------------------------------------------------------- internal
+
+    async def _async_on_hass_stop(self, _event: Event) -> None:
+        """Disconnect when Home Assistant shuts down.
+
+        The delayed state save is flushed by the store at the final write.
+        """
+        self._unsub_hass_stop = None
+        await self.client.stop()
+
+    @callback
+    def _remove_hass_stop_listener(self) -> None:
+        # Removing a one-time listener that already fired logs an error.
+        if self._unsub_hass_stop is not None:
+            self._unsub_hass_stop()
+            self._unsub_hass_stop = None
 
     def _ensure_on(self) -> None:
         """Refuse settings while the clock is off: it ignores every key but POWER."""
