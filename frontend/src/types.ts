@@ -22,7 +22,16 @@ export interface HomeAssistant {
   entities: Record<string, HassEntityRegistryEntry>;
   devices: Record<string, HassDevice>;
   language: string;
-  callService(domain: string, service: string, data?: Record<string, unknown>): Promise<unknown>;
+  themes?: unknown;
+  localize(key: string, values?: Record<string, unknown>): string;
+  callService(
+    domain: string,
+    service: string,
+    data?: Record<string, unknown>,
+    target?: Record<string, unknown>,
+    notifyOnError?: boolean,
+    returnResponse?: boolean,
+  ): Promise<unknown>;
 }
 
 export interface CardConfig {

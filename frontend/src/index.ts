@@ -11,13 +11,18 @@ function define(name: string, ctor: CustomElementConstructor): void {
   if (!customElements.get(name)) customElements.define(name, ctor);
 }
 
+/** Announce a card in the card picker once, even if the bundle loads twice. */
+function registerCard(card: Record<string, unknown>): void {
+  window.customCards = window.customCards || [];
+  if (!window.customCards.some((c) => c.type === card.type)) window.customCards.push(card);
+}
+
 define("clt-wortuhr-remote-card", CltWortuhrRemoteCard);
 
-window.customCards = window.customCards || [];
-window.customCards.push({
+registerCard({
   type: "clt-wortuhr-remote-card",
-  name: "CLT Wortuhr – Fernbedienung",
-  description: "Alle Tasten der CLT-Fernbedienung mit Zustandsanzeige.",
+  name: "CLT Wortuhr Remote",
+  description: "All keys of the CLT remote with state display.",
   preview: true,
 });
 

@@ -6067,7 +6067,16 @@ export interface HomeAssistant {
   entities: Record<string, HassEntityRegistryEntry>;
   devices: Record<string, HassDevice>;
   language: string;
-  callService(domain: string, service: string, data?: Record<string, unknown>): Promise<unknown>;
+  themes?: unknown;
+  localize(key: string, values?: Record<string, unknown>): string;
+  callService(
+    domain: string,
+    service: string,
+    data?: Record<string, unknown>,
+    target?: Record<string, unknown>,
+    notifyOnError?: boolean,
+    returnResponse?: boolean,
+  ): Promise<unknown>;
 }
 
 export interface CardConfig {
@@ -6195,6 +6204,16 @@ const TEXT: Record<string, Record<string, string>> = {
     device: "Uhr",
     name: "Name (optional)",
     show_time: "Tasten zum Stellen der Uhrzeit zeigen",
+    unchanged: "unverändert",
+    error_unknown: "Befehl fehlgeschlagen.",
+    color_red: "Rot",
+    color_green: "Grün",
+    color_dark_blue: "Dunkelblau",
+    color_pink: "Pink",
+    color_white: "Weiß",
+    color_light_blue: "Hellblau",
+    color_yellow: "Gelb",
+    color_rainbow: "Regenbogen",
   },
   en: {
     choose_device: "Choose a clock in the card editor.",
@@ -6224,6 +6243,16 @@ const TEXT: Record<string, Record<string, string>> = {
     device: "Clock",
     name: "Name (optional)",
     show_time: "Show time setting keys",
+    unchanged: "unchanged",
+    error_unknown: "Command failed.",
+    color_red: "Red",
+    color_green: "Green",
+    color_dark_blue: "Dark blue",
+    color_pink: "Pink",
+    color_white: "White",
+    color_light_blue: "Light blue",
+    color_yellow: "Yellow",
+    color_rainbow: "Rainbow",
   },
 };
 
@@ -6246,12 +6275,15 @@ export function t(hass: HomeAssistant | undefined, key: string): string {
 **Step 1: `src/remote-card.ts`**
 
 ```ts
-import { LitElement, css, html, nothing } from "lit";
+import { LitElement, css, html, noChange, nothing, type PropertyValues } from "lit";
+import { live } from "lit/directives/live.js";
 import type { CardConfig, HomeAssistant } from "./types";
 import {
   COLORS,
+  DOMAIN,
   REGIONS,
   TRANSITIONS,
+  type ClockEntities,
   accentOf,
   colorOf,
   deviceName,
@@ -6263,6 +6295,27 @@ import {
 } from "./model";
 
 const ERROR_TIMEOUT_MS = 6000;
+
+interface KeyOptions {
+  /** Visible text; icon keys use label instead. */
+  text?: string;
+  icon?: string;
+  /** Accessible name for icon keys, tooltip for all keys. */
+  label?: string;
+  /** Toggle state: sets the active look and aria-pressed. */
+  pressed?: boolean;
+  /** The entity behind the key does not exist. */
+  missing?: boolean;
+  extraClass?: string;
+  run: () => void;
+}
+
+interface ServiceError {
+  message?: string;
+  translation_domain?: string;
+  translation_key?: string;
+  translation_placeholders?: Record<string, unknown>;
+}
 
 export class CltWortuhrRemoteCard extends LitElement {
   static properties = {
@@ -6280,6 +6333,7 @@ export class CltWortuhrRemoteCard extends LitElement {
   private _busy: ReadonlySet<string> = new Set();
   private _error?: string;
   private _errorTimer?: number;
+  private _cache?: { entities: HomeAssistant["entities"]; deviceId?: string; result: ClockEntities };
 
   static getConfigElement(): HTMLElement {
     return document.createElement("clt-wortuhr-card-editor");
@@ -6290,6 +6344,14 @@ export class CltWortuhrRemoteCard extends LitElement {
   }
 
   setConfig(config: CardConfig): void {
+    if (!config || typeof config !== "object") throw new Error("Invalid configuration");
+    if (config.device_id !== undefined && typeof config.device_id !== "string") {
+      throw new Error("device_id must be a string");
+    }
+    if (config.name !== undefined && typeof config.name !== "string") throw new Error("name must be a string");
+    if (config.show_time !== undefined && typeof config.show_time !== "boolean") {
+      throw new Error("show_time must be true or false");
+    }
     this._config = { show_time: true, ...config };
   }
 
@@ -6303,17 +6365,62 @@ export class CltWortuhrRemoteCard extends LitElement {
 
   disconnectedCallback(): void {
     window.clearTimeout(this._errorTimer);
+    this._error = undefined;
     super.disconnectedCallback();
   }
 
+  /** Entities of the configured clock, cached per entity registry and device. */
+  private _entities(): ClockEntities {
+    const hass = this.hass!;
+    const deviceId = this._config?.device_id;
+    const cache = this._cache;
+    if (!cache || cache.entities !== hass.entities || cache.deviceId !== deviceId) {
+      this._cache = { entities: hass.entities, deviceId, result: findEntities(hass, deviceId) };
+    }
+    return this._cache!.result;
+  }
+
+  /** Render only when the config, the card's own state or one of the clock's entities changed. */
+  protected shouldUpdate(changed: PropertyValues): boolean {
+    if (!changed.has("hass") || changed.size > 1) return true;
+    const old = changed.get("hass") as HomeAssistant | undefined;
+    const hass = this.hass;
+    if (!old || !hass) return true;
+    if (
+      old.entities !== hass.entities ||
+      old.devices !== hass.devices ||
+      old.language !== hass.language ||
+      old.themes !== hass.themes
+    ) {
+      return true;
+    }
+    const ents = this._entities();
+    return [ents.light, ents.transition, ents.region, ents.ldr].some(
+      (id) => id !== undefined && old.states[id] !== hass.states[id],
+    );
+  }
+
+  /** The value binding runs before the options exist on first render; set it again afterwards. */
+  protected updated(): void {
+    const select = this.renderRoot.querySelector<HTMLSelectElement>("select.region");
+    const region = this._cache?.result.region;
+    if (!select || !region || this._busy.has("region")) return;
+    const value = this.hass?.states[region]?.state ?? "";
+    if (select.value !== value && (value === "" || [...select.options].some((o) => o.value === value))) {
+      select.value = value;
+    }
+  }
+
   /** Call a service for one key: the key is busy until HA answers, errors show inline. */
-  private async _run(key: string, domain: string, service: string, data: Record<string, unknown>): Promise<void> {
-    if (!this.hass || this._busy.has(key)) return;
+  private async _run(key: string, domain: string, service: string, data: Record<string, unknown>): Promise<boolean> {
+    if (!this.hass || this._busy.has(key)) return false;
     this._busy = new Set(this._busy).add(key);
     try {
-      await this.hass.callService(domain, service, data);
+      await this.hass.callService(domain, service, data, undefined, false);
+      return true;
     } catch (err) {
       this._showError(err);
+      return false;
     } finally {
       const next = new Set(this._busy);
       next.delete(key);
@@ -6321,21 +6428,55 @@ export class CltWortuhrRemoteCard extends LitElement {
     }
   }
 
+  private _errorText(err: unknown): string {
+    const e = (err ?? {}) as ServiceError;
+    if (e.translation_key && this.hass?.localize) {
+      const text = this.hass.localize(
+        `component.${e.translation_domain ?? DOMAIN}.exceptions.${e.translation_key}.message`,
+        e.translation_placeholders,
+      );
+      if (text) return text;
+    }
+    return e.message || t(this.hass, "error_unknown");
+  }
+
   private _showError(err: unknown): void {
-    const message = (err as { message?: string } | undefined)?.message;
-    this._error = message || String(err);
+    this._error = this._errorText(err);
     window.clearTimeout(this._errorTimer);
     this._errorTimer = window.setTimeout(() => (this._error = undefined), ERROR_TIMEOUT_MS);
   }
 
   private _press(key: string): void {
-    const entityId = findEntities(this.hass!, this._config?.device_id).buttons[key];
+    const entityId = this._entities().buttons[key];
     if (entityId) this._run(key, "button", "press", { entity_id: entityId });
   }
 
-  /** Class suffix for a key that waits for its service call. */
-  private _state(key: string): string {
-    return this._busy.has(key) ? "busy" : "";
+  /** One key. Busy keys stay focusable (aria-disabled), missing entities disable the key. */
+  private _key(id: string, o: KeyOptions) {
+    const busy = this._busy.has(id);
+    const classes = [
+      "key",
+      o.text !== undefined ? "text" : "",
+      o.pressed ? "active" : "",
+      busy ? "busy" : "",
+      o.extraClass ?? "",
+    ].join(" ");
+    return html`<button
+      class=${classes}
+      ?disabled=${!!o.missing}
+      aria-disabled=${busy ? "true" : "false"}
+      aria-label=${o.text === undefined && o.label ? o.label : nothing}
+      aria-pressed=${o.pressed === undefined ? nothing : o.pressed ? "true" : "false"}
+      title=${o.label ?? nothing}
+      @click=${o.run}
+    >
+      ${o.icon ? html`<ha-icon icon=${o.icon}></ha-icon>` : o.text}
+    </button>`;
+  }
+
+  /** Key that presses one button entity of the clock. */
+  private _button(ents: ClockEntities, key: string, o: Omit<KeyOptions, "run" | "missing">) {
+    return this._key(key, { ...o, missing: !ents.buttons[key], run: () => this._press(key) });
   }
 
   private _empty(text: string) {
@@ -6350,20 +6491,23 @@ export class CltWortuhrRemoteCard extends LitElement {
   protected render() {
     if (!this.hass || !this._config) return nothing;
     if (!this._config.device_id) return this._empty(t(this.hass, "choose_device"));
-    const ents = findEntities(this.hass, this._config.device_id);
-    if (!ents.light) return this._empty(t(this.hass, "no_entities"));
-    const light = this.hass.states[ents.light];
+    const ents = this._entities();
+    const lightId = ents.light;
+    if (!lightId) return this._empty(t(this.hass, "no_entities"));
+    const hass = this.hass;
+    const light = hass.states[lightId];
     const available = isAvailable(light);
     const on = light?.state === "on";
     const assumed = !!light?.attributes.assumed_state;
     const active = colorOf(light);
     const accent = accentOf(active);
-    const transition = ents.transition ? this.hass.states[ents.transition]?.state : undefined;
-    const ldrOn = ents.ldr ? this.hass.states[ents.ldr]?.state === "on" : false;
-    const region = ents.region ? this.hass.states[ents.region]?.state : undefined;
+    const transition = ents.transition ? hass.states[ents.transition]?.state : undefined;
+    const ldrOn = ents.ldr ? hass.states[ents.ldr]?.state === "on" : false;
+    const region = ents.region ? hass.states[ents.region]?.state : undefined;
     const level: number | null = light?.attributes.brightness_level ?? null;
     const steps: number = light?.attributes.brightness_steps ?? 10;
-    const name = this._config.name || deviceName(this.hass, this._config.device_id);
+    const name = this._config.name || deviceName(hass, this._config.device_id);
+    const regionBusy = this._busy.has("region");
 
     return html`
       <ha-card>
@@ -6372,12 +6516,14 @@ export class CltWortuhrRemoteCard extends LitElement {
             <span class="dot ${available ? "ok" : ""}"></span>
             <span class="name">${name}</span>
             ${available && assumed
-              ? html`<span class="assumed" title=${t(this.hass, "assumed_hint")}>${t(this.hass, "assumed")}</span>`
+              ? html`<span class="assumed" title=${t(hass, "assumed_hint")} aria-describedby="assumed-hint"
+                    >${t(hass, "assumed")}</span
+                  ><span id="assumed-hint" class="sr-only">${t(hass, "assumed_hint")}</span>`
               : nothing}
             <button
               class="icon-btn"
-              title=${t(this.hass, "sync")}
-              aria-label=${t(this.hass, "sync")}
+              title=${t(hass, "sync")}
+              aria-label=${t(hass, "sync")}
               aria-expanded=${this._syncOpen ? "true" : "false"}
               @click=${() => (this._syncOpen = !this._syncOpen)}
             >
@@ -6386,26 +6532,20 @@ export class CltWortuhrRemoteCard extends LitElement {
           </div>
           ${available
             ? nothing
-            : html`<p class="line status"><ha-icon icon="mdi:bluetooth-off"></ha-icon>${t(this.hass, "unavailable")}</p>`}
+            : html`<p class="line status"><ha-icon icon="mdi:bluetooth-off"></ha-icon>${t(hass, "unavailable")}</p>`}
           ${this._syncOpen ? this._renderSync(on, active?.key, level, transition, ldrOn, region, steps) : nothing}
-          <div class="body ${available ? "" : "disabled"}">
+          <div class="body ${available ? "" : "disabled"}" ?inert=${!available}>
             <div class="row four">
               ${this._config.show_time
-                ? html`<button
-                    class="key ${this._state("time")}"
-                    ?disabled=${this._busy.has("time")}
-                    title=${t(this.hass, "time")}
-                    aria-label=${t(this.hass, "time")}
-                    @click=${() => this._press("time")}
-                  >
-                    <ha-icon icon="mdi:clock-outline"></ha-icon>
-                  </button>`
+                ? this._button(ents, "time", { icon: "mdi:clock-outline", label: t(hass, "time") })
                 : html`<span></span>`}
               <select
-                class="key text region ${this._state("region")}"
-                ?disabled=${this._busy.has("region")}
-                title=${t(this.hass, "region")}
-                aria-label=${t(this.hass, "region")}
+                class="key text region ${regionBusy ? "busy" : ""}"
+                ?disabled=${!ents.region}
+                aria-disabled=${regionBusy ? "true" : "false"}
+                title=${t(hass, "region")}
+                aria-label=${t(hass, "region")}
+                .value=${regionBusy ? noChange : live(region ?? "")}
                 @change=${(ev: Event) =>
                   ents.region &&
                   this._run("region", "select", "select_option", {
@@ -6413,130 +6553,87 @@ export class CltWortuhrRemoteCard extends LitElement {
                     option: (ev.target as HTMLSelectElement).value,
                   })}
               >
+                <option value="" hidden ?selected=${!region}></option>
                 ${REGIONS.map((o) => html`<option value=${o} ?selected=${o === region}>${regionLabel(o)}</option>`)}
               </select>
-              <button
-                class="key text ${this._state("seconds")}"
-                ?disabled=${this._busy.has("seconds")}
-                title=${t(this.hass, "seconds_hint")}
-                @click=${() => this._press("seconds")}
-              >
-                ${t(this.hass, "seconds")}
-              </button>
-              <button
-                class="key power ${on ? "active" : ""} ${this._state("power")}"
-                ?disabled=${this._busy.has("power")}
-                aria-label=${t(this.hass, "power")}
-                aria-pressed=${on ? "true" : "false"}
-                @click=${() => this._run("power", "light", on ? "turn_off" : "turn_on", { entity_id: ents.light })}
-              >
-                <ha-icon icon="mdi:power"></ha-icon>
-              </button>
+              ${this._button(ents, "seconds", { text: t(hass, "seconds"), label: t(hass, "seconds_hint") })}
+              ${this._key("power", {
+                icon: "mdi:power",
+                label: t(hass, "power"),
+                pressed: on,
+                extraClass: "power",
+                run: () => this._run("power", "light", on ? "turn_off" : "turn_on", { entity_id: lightId }),
+              })}
             </div>
 
             <div class="panel colors">
-              ${COLORS.map(
-                (c) => html`<button
-                  class="swatch ${active?.key === c.key ? "selected" : ""} ${this._state(`color_${c.key}`)}"
+              ${COLORS.map((c) => {
+                const id = `color_${c.key}`;
+                const busy = this._busy.has(id);
+                const selected = active?.key === c.key;
+                return html`<button
+                  class="swatch ${selected ? "selected" : ""} ${busy ? "busy" : ""}"
                   style="background:${c.css}"
-                  ?disabled=${this._busy.has(`color_${c.key}`)}
-                  aria-label=${c.key}
-                  aria-pressed=${active?.key === c.key ? "true" : "false"}
+                  aria-disabled=${busy ? "true" : "false"}
+                  aria-label=${t(hass, id)}
+                  aria-pressed=${selected ? "true" : "false"}
+                  title=${t(hass, id)}
                   @click=${() =>
                     this._run(
-                      `color_${c.key}`,
+                      id,
                       "light",
                       "turn_on",
-                      c.hs ? { entity_id: ents.light, hs_color: c.hs } : { entity_id: ents.light, effect: "rainbow" },
+                      c.hs ? { entity_id: lightId, hs_color: c.hs } : { entity_id: lightId, effect: "rainbow" },
                     )}
-                ></button>`,
-              )}
+                ></button>`;
+              })}
             </div>
 
             <div class="panel row four">
-              ${TRANSITIONS.map(
-                (option) => html`<button
-                  class="key text ${transition === option ? "active" : ""} ${this._state(`transition_${option}`)}"
-                  ?disabled=${this._busy.has(`transition_${option}`)}
-                  aria-pressed=${transition === option ? "true" : "false"}
-                  @click=${() =>
+              ${TRANSITIONS.map((option) =>
+                this._key(`transition_${option}`, {
+                  text: option[0].toUpperCase() + option.slice(1),
+                  pressed: transition === option,
+                  missing: !ents.transition,
+                  run: () =>
                     ents.transition &&
                     this._run(`transition_${option}`, "select", "select_option", {
                       entity_id: ents.transition,
                       option,
-                    })}
-                >
-                  ${option[0].toUpperCase() + option.slice(1)}
-                </button>`,
+                    }),
+                }),
               )}
             </div>
 
             <div class="row bottom ${this._config.show_time ? "" : "no-time"}">
               ${this._config.show_time
                 ? html`<div class="panel grid2">
-                    ${(
-                      [
-                        ["hour_plus", `${t(this.hass, "hour")} +`],
-                        ["minute_plus", `${t(this.hass, "minute")} +`],
-                        ["hour_minus", `${t(this.hass, "hour")} −`],
-                        ["minute_minus", `${t(this.hass, "minute")} −`],
-                      ] as const
-                    ).map(
-                      ([key, label]) => html`<button
-                        class="key text ${this._state(key)}"
-                        ?disabled=${this._busy.has(key)}
-                        @click=${() => this._press(key)}
-                      >
-                        ${label}
-                      </button>`,
-                    )}
+                    ${this._button(ents, "hour_plus", { text: `${t(hass, "hour")} +` })}
+                    ${this._button(ents, "minute_plus", { text: `${t(hass, "minute")} +` })}
+                    ${this._button(ents, "hour_minus", { text: `${t(hass, "hour")} −` })}
+                    ${this._button(ents, "minute_minus", { text: `${t(hass, "minute")} −` })}
                   </div>`
                 : nothing}
               <div class="panel stack">
-                <button
-                  class="key ${this._state("brighter")}"
-                  ?disabled=${this._busy.has("brighter")}
-                  title=${t(this.hass, "brighter")}
-                  aria-label=${t(this.hass, "brighter")}
-                  @click=${() => this._press("brighter")}
-                >
-                  <ha-icon icon="mdi:brightness-7"></ha-icon>
-                </button>
-                <button
-                  class="key ${this._state("darker")}"
-                  ?disabled=${this._busy.has("darker")}
-                  title=${t(this.hass, "darker")}
-                  aria-label=${t(this.hass, "darker")}
-                  @click=${() => this._press("darker")}
-                >
-                  <ha-icon icon="mdi:brightness-5"></ha-icon>
-                </button>
+                ${this._button(ents, "brighter", { icon: "mdi:brightness-7", label: t(hass, "brighter") })}
+                ${this._button(ents, "darker", { icon: "mdi:brightness-5", label: t(hass, "darker") })}
               </div>
               <div class="panel stack">
-                <button
-                  class="key text ${ldrOn ? "active" : ""} ${this._state("ldr")}"
-                  ?disabled=${this._busy.has("ldr")}
-                  title=${t(this.hass, "ldr")}
-                  aria-pressed=${ldrOn ? "true" : "false"}
-                  @click=${() => ents.ldr && this._run("ldr", "switch", "toggle", { entity_id: ents.ldr })}
-                >
-                  LDR
-                </button>
-                <button
-                  class="key text ${this._state("mode")}"
-                  ?disabled=${this._busy.has("mode")}
-                  title=${t(this.hass, "mode_hint")}
-                  @click=${() => this._press("mode")}
-                >
-                  ${t(this.hass, "mode")}
-                </button>
+                ${this._key("ldr", {
+                  text: "LDR",
+                  label: t(hass, "ldr"),
+                  pressed: ldrOn,
+                  missing: !ents.ldr,
+                  run: () => ents.ldr && this._run("ldr", "switch", "toggle", { entity_id: ents.ldr }),
+                })}
+                ${this._button(ents, "mode", { text: t(hass, "mode"), label: t(hass, "mode_hint") })}
               </div>
             </div>
 
             <div
               class="level"
               role="meter"
-              aria-label=${t(this.hass, "level")}
+              aria-label=${t(hass, "level")}
               aria-valuemin="0"
               aria-valuemax=${steps}
               aria-valuenow=${level ?? 0}
@@ -6545,11 +6642,9 @@ export class CltWortuhrRemoteCard extends LitElement {
               <div class="level-fill" style="transform:scaleX(${level ? level / steps : 0})"></div>
             </div>
           </div>
-          ${this._error
-            ? html`<p class="line error" role="status">
-                <ha-icon icon="mdi:alert-circle-outline"></ha-icon>${this._error}
-              </p>`
-            : nothing}
+          <p class="line error ${this._error ? "shown" : ""}" role="status" aria-live="polite">${this._error
+              ? html`<ha-icon icon="mdi:alert-circle-outline"></ha-icon>${this._error}`
+              : nothing}</p>
         </div>
       </ha-card>
     `;
@@ -6564,23 +6659,23 @@ export class CltWortuhrRemoteCard extends LitElement {
     region: string | undefined,
     steps: number,
   ) {
-    const submit = (ev: Event) => {
+    const submit = async (ev: Event) => {
       ev.preventDefault();
-      const form = ev.target as HTMLFormElement;
-      const data = new FormData(form);
+      const data = new FormData(ev.target as HTMLFormElement);
       const payload: Record<string, unknown> = {
         device_id: this._config!.device_id,
         power: data.get("power") === "on",
         ldr: data.get("ldr") === "on",
-        region: data.get("region"),
-        color: data.get("color"),
-        transition: data.get("transition"),
       };
+      for (const key of ["region", "color", "transition"]) {
+        const value = data.get(key);
+        if (value) payload[key] = value;
+      }
       const lvl = Number(data.get("level"));
       if (lvl >= 1) payload.brightness_level = lvl;
-      this._syncOpen = false;
-      this._run("sync", "clt_wortuhr", "set_assumed_state", payload);
+      if (await this._run("sync", DOMAIN, "set_assumed_state", payload)) this._syncOpen = false;
     };
+    const unchanged = html`<option value="">${t(this.hass, "unchanged")}</option>`;
     return html`
       <form class="sync" @submit=${submit}>
         <p class="muted">${t(this.hass, "sync_hint")}</p>
@@ -6589,18 +6684,23 @@ export class CltWortuhrRemoteCard extends LitElement {
         <label class="field"
           >${t(this.hass, "region")}
           <select name="region">
+            ${unchanged}
             ${REGIONS.map((o) => html`<option value=${o} ?selected=${o === region}>${regionLabel(o)}</option>`)}
           </select>
         </label>
         <label class="field"
           >${t(this.hass, "color")}
           <select name="color">
-            ${COLORS.map((c) => html`<option value=${c.key} ?selected=${c.key === color}>${c.key}</option>`)}
+            ${unchanged}
+            ${COLORS.map(
+              (c) => html`<option value=${c.key} ?selected=${c.key === color}>${t(this.hass, `color_${c.key}`)}</option>`,
+            )}
           </select>
         </label>
         <label class="field"
           >${t(this.hass, "transition")}
           <select name="transition">
+            ${unchanged}
             ${TRANSITIONS.map((o) => html`<option value=${o} ?selected=${o === transition}>${o}</option>`)}
           </select>
         </label>
@@ -6608,7 +6708,13 @@ export class CltWortuhrRemoteCard extends LitElement {
           >${t(this.hass, "level")}
           <input type="number" name="level" min="1" max=${steps} .value=${level ? String(level) : ""} />
         </label>
-        <button type="submit" class="key text">${t(this.hass, "save")}</button>
+        <button
+          type="submit"
+          class="key text ${this._busy.has("sync") ? "busy" : ""}"
+          aria-disabled=${this._busy.has("sync") ? "true" : "false"}
+        >
+          ${t(this.hass, "save")}
+        </button>
       </form>
     `;
   }
@@ -6627,6 +6733,14 @@ export class CltWortuhrRemoteCard extends LitElement {
     .card {
       container-type: inline-size;
     }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
     .empty {
       display: grid;
       grid-template-columns: auto 1fr;
@@ -6644,15 +6758,16 @@ export class CltWortuhrRemoteCard extends LitElement {
       color: var(--state-icon-color);
     }
     .header {
-      display: flex;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-auto-flow: column;
+      grid-auto-columns: auto;
       align-items: center;
       gap: 8px;
       margin-bottom: var(--clt-gap);
     }
     .name {
       font-weight: 500;
-      flex: 1;
-      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -6671,7 +6786,6 @@ export class CltWortuhrRemoteCard extends LitElement {
       line-height: 20px;
     }
     .dot {
-      flex: none;
       width: 8px;
       height: 8px;
       border-radius: 50%;
@@ -6692,12 +6806,14 @@ export class CltWortuhrRemoteCard extends LitElement {
       color: var(--secondary-text-color);
     }
     .error {
-      margin: var(--clt-gap) 0 0;
+      margin: 0;
       color: var(--error-color);
+    }
+    .error.shown {
+      margin-top: var(--clt-gap);
     }
     .body.disabled {
       opacity: 0.4;
-      pointer-events: none;
     }
     .row {
       display: grid;
@@ -6775,27 +6891,32 @@ export class CltWortuhrRemoteCard extends LitElement {
       background-color: color-mix(in srgb, var(--clt-accent) 24%, var(--card-background-color));
       box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--clt-accent) 60%, transparent);
     }
+    .key:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
     @media (hover: hover) {
-      .key:not(.active):not(:disabled):hover {
+      .key:not(.active):not(:disabled):not([aria-disabled="true"]):hover,
+      .icon-btn:hover {
         background-color: var(--clt-hover);
       }
-      .key.active:not(:disabled):hover,
-      .swatch:not(:disabled):hover {
+      .key.active:not([aria-disabled="true"]):hover,
+      .swatch:not([aria-disabled="true"]):hover {
         opacity: 0.85;
       }
     }
-    .key:active,
-    .swatch:active {
+    .key:not(:disabled):active,
+    .swatch:active,
+    .icon-btn:active {
       transform: scale(0.97);
     }
-    .key:disabled,
-    .swatch:disabled {
+    [aria-disabled="true"] {
       cursor: progress;
     }
     .key:focus-visible,
     .swatch:focus-visible,
     .icon-btn:focus-visible {
-      outline: 2px solid var(--primary-color);
+      outline: 2px solid var(--clt-accent, var(--primary-color));
       outline-offset: 2px;
     }
     .busy {
@@ -6809,10 +6930,15 @@ export class CltWortuhrRemoteCard extends LitElement {
     .icon-btn {
       display: grid;
       place-items: center;
-      background: none;
-      padding: 4px;
+      min-width: 44px;
+      min-height: 44px;
+      margin: -8px -8px -8px 0;
+      background-color: transparent;
       border-radius: 50%;
       color: var(--secondary-text-color);
+      transition:
+        transform 200ms var(--clt-ease),
+        background-color 200ms var(--clt-ease);
     }
     .swatch {
       width: min(var(--clt-key), 100%);
@@ -6892,11 +7018,13 @@ export class CltWortuhrRemoteCard extends LitElement {
     @media (prefers-reduced-motion: reduce) {
       .key,
       .swatch,
+      .icon-btn,
       .level-fill {
         transition: none;
       }
       .key:active,
-      .swatch:active {
+      .swatch:active,
+      .icon-btn:active {
         transform: none;
       }
       .busy {
@@ -6924,13 +7052,18 @@ function define(name: string, ctor: CustomElementConstructor): void {
   if (!customElements.get(name)) customElements.define(name, ctor);
 }
 
+/** Announce a card in the card picker once, even if the bundle loads twice. */
+function registerCard(card: Record<string, unknown>): void {
+  window.customCards = window.customCards || [];
+  if (!window.customCards.some((c) => c.type === card.type)) window.customCards.push(card);
+}
+
 define("clt-wortuhr-remote-card", CltWortuhrRemoteCard);
 
-window.customCards = window.customCards || [];
-window.customCards.push({
+registerCard({
   type: "clt-wortuhr-remote-card",
-  name: "CLT Wortuhr – Fernbedienung",
-  description: "Alle Tasten der CLT-Fernbedienung mit Zustandsanzeige.",
+  name: "CLT Wortuhr Remote",
+  description: "All keys of the CLT remote with state display.",
   preview: true,
 });
 
@@ -7203,10 +7336,10 @@ import { CltWortuhrDialog, CltWortuhrTileCard } from "./tile-card";
 define("clt-wortuhr-dialog", CltWortuhrDialog);
 define("clt-wortuhr-tile-card", CltWortuhrTileCard);
 
-window.customCards.push({
+registerCard({
   type: "clt-wortuhr-tile-card",
-  name: "CLT Wortuhr – Kachel",
-  description: "Kompakte Kachel mit Ein/Aus. Tippen öffnet die Fernbedienung.",
+  name: "CLT Wortuhr Tile",
+  description: "Compact tile with power key. Tap to open the remote.",
   preview: true,
 });
 ```
