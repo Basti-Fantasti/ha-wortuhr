@@ -104,9 +104,27 @@
   },
   "exceptions": {
     "clock_off": { "message": "{name} is off. Switch it on first." },
+    "invalid_level": { "message": "Brightness level {level} is outside 1..{steps} of {name}." },
     "send_failed": { "message": "Could not send to {name}: {error}" },
     "unknown_device": { "message": "Device {device_id} is not a set-up CLT clock." },
     "unknown_effect": { "message": "Unknown effect: {effect}" }
+  },
+  "selector": {
+    "color": {
+      "options": {
+        "red": "Red", "green": "Green", "dark_blue": "Dark blue", "pink": "Pink",
+        "white": "White", "light_blue": "Light blue", "yellow": "Yellow", "rainbow": "Rainbow"
+      }
+    },
+    "transition": {
+      "options": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+    },
+    "region": {
+      "options": {
+        "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
+        "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
+      }
+    }
   },
   "services": {
     "set_assumed_state": {

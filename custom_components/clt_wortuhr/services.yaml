@@ -1,0 +1,34 @@
+set_assumed_state:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: clt_wortuhr
+    power:
+      selector:
+        boolean:
+    color:
+      selector:
+        select:
+          translation_key: color
+          options: [red, green, dark_blue, pink, white, light_blue, yellow, rainbow]
+    brightness_level:
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    transition:
+      selector:
+        select:
+          translation_key: transition
+          options: [normal, fade, matrix, slide]
+    ldr:
+      selector:
+        boolean:
+    region:
+      selector:
+        select:
+          translation_key: region
+          options: [de, de_sw, de_ba, de_sa, ch, ch_x, en, fr, it, nl, es]

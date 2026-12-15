@@ -2259,9 +2259,27 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
   },
   "exceptions": {
     "clock_off": { "message": "{name} is off. Switch it on first." },
+    "invalid_level": { "message": "Brightness level {level} is outside 1..{steps} of {name}." },
     "send_failed": { "message": "Could not send to {name}: {error}" },
     "unknown_device": { "message": "Device {device_id} is not a set-up CLT clock." },
     "unknown_effect": { "message": "Unknown effect: {effect}" }
+  },
+  "selector": {
+    "color": {
+      "options": {
+        "red": "Red", "green": "Green", "dark_blue": "Dark blue", "pink": "Pink",
+        "white": "White", "light_blue": "Light blue", "yellow": "Yellow", "rainbow": "Rainbow"
+      }
+    },
+    "transition": {
+      "options": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+    },
+    "region": {
+      "options": {
+        "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
+        "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
+      }
+    }
   },
   "services": {
     "set_assumed_state": {
@@ -2390,9 +2408,27 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
   },
   "exceptions": {
     "clock_off": { "message": "{name} ist ausgeschaltet. Bitte zuerst einschalten." },
+    "invalid_level": { "message": "Helligkeitsstufe {level} liegt außerhalb von 1..{steps} für {name}." },
     "send_failed": { "message": "Senden an {name} fehlgeschlagen: {error}" },
     "unknown_device": { "message": "Gerät {device_id} ist keine eingerichtete CLT-Uhr." },
     "unknown_effect": { "message": "Unbekannter Effekt: {effect}" }
+  },
+  "selector": {
+    "color": {
+      "options": {
+        "red": "Rot", "green": "Grün", "dark_blue": "Dunkelblau", "pink": "Pink",
+        "white": "Weiß", "light_blue": "Hellblau", "yellow": "Gelb", "rainbow": "Regenbogen"
+      }
+    },
+    "transition": {
+      "options": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+    },
+    "region": {
+      "options": {
+        "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
+        "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
+      }
+    }
   },
   "services": {
     "set_assumed_state": {
@@ -3485,6 +3521,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN
 from .coordinator import STORAGE_VERSION, CltDevice, storage_key
+from .services import async_register_services
 
 PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.LIGHT, Platform.SELECT, Platform.SWITCH]
 
@@ -3494,7 +3531,8 @@ type CltConfigEntry = ConfigEntry[CltDevice]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up the integration once, before any clock."""
+    """Set up services once for all clocks."""
+    async_register_services(hass)
     return True
 
 
@@ -4645,10 +4683,14 @@ git commit -m "Add button entities for all remote keys"
 """Tests for the set_assumed_state service."""
 
 import pytest
+import voluptuous as vol
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import service as service_helper
+from homeassistant.helpers.translation import async_get_translations
+from homeassistant.loader import async_get_integration
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.clt_wortuhr.const import DOMAIN, SERVICE_SET_ASSUMED_STATE
@@ -4657,15 +4699,23 @@ from custom_components.clt_wortuhr.protocol import Command
 from .conftest import ADDRESS, FakeClient
 
 
+def _device_id(hass: HomeAssistant) -> str:
+    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, ADDRESS)})
+    assert device is not None
+    return device.id
+
+
+async def _call(hass: HomeAssistant, data: dict) -> None:
+    await hass.services.async_call(DOMAIN, SERVICE_SET_ASSUMED_STATE, data, blocking=True)
+
+
 async def test_set_assumed_state_sends_nothing(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, ADDRESS)})
-    await hass.services.async_call(
-        DOMAIN,
-        SERVICE_SET_ASSUMED_STATE,
+    await _call(
+        hass,
         {
-            "device_id": device.id,
+            "device_id": _device_id(hass),
             "power": False,
             "color": "pink",
             "brightness_level": 3,
@@ -4673,7 +4723,6 @@ async def test_set_assumed_state_sends_nothing(
             "ldr": True,
             "region": "ch_x",
         },
-        blocking=True,
     )
     state = setup_entry.runtime_data.state
     assert (state.power, state.color, state.level, state.transition) == (False, Command.PINK, 3, Command.FADE)
@@ -4681,11 +4730,102 @@ async def test_set_assumed_state_sends_nothing(
     assert fake_clients[0].sent == []
 
 
+async def test_partial_update_keeps_other_fields(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    before = setup_entry.runtime_data.state
+    await _call(hass, {"device_id": _device_id(hass), "color": "rainbow"})
+    state = setup_entry.runtime_data.state
+    assert state.color is Command.RAINBOW
+    assert (state.power, state.level, state.transition, state.ldr, state.region) == (
+        before.power,
+        before.level,
+        before.transition,
+        before.ldr,
+        before.region,
+    )
+    assert fake_clients[0].sent == []
+
+
+async def test_level_above_steps_is_rejected(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    steps = setup_entry.runtime_data.steps
+    with pytest.raises(ServiceValidationError) as err:
+        await _call(hass, {"device_id": _device_id(hass), "brightness_level": steps + 1})
+    assert err.value.translation_key == "invalid_level"
+    assert setup_entry.runtime_data.state.level is None
+    await _call(hass, {"device_id": _device_id(hass), "brightness_level": steps})
+    assert setup_entry.runtime_data.state.level == steps
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"color": "blue"},
+        {"color": "PINK"},
+        {"transition": "wipe"},
+        {"region": "CH_X"},
+        {"region": "at"},
+        {"brightness_level": 0},
+        {"brightness_level": 65},
+        {"seconds": True},
+    ],
+)
+async def test_invalid_values(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, data: dict
+) -> None:
+    before = setup_entry.runtime_data.state
+    with pytest.raises(vol.Invalid):
+        await _call(hass, {"device_id": _device_id(hass), **data})
+    assert setup_entry.runtime_data.state == before
+
+
 async def test_unknown_device(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
-    with pytest.raises(ServiceValidationError):
-        await hass.services.async_call(
-            DOMAIN, SERVICE_SET_ASSUMED_STATE, {"device_id": "nope", "power": True}, blocking=True
-        )
+    with pytest.raises(ServiceValidationError) as err:
+        await _call(hass, {"device_id": "nope", "power": True})
+    assert err.value.translation_key == "unknown_device"
+
+
+async def test_unloaded_clock_is_unknown(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    device_id = _device_id(hass)
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    with pytest.raises(ServiceValidationError) as err:
+        await _call(hass, {"device_id": device_id, "power": True})
+    assert err.value.translation_key == "unknown_device"
+
+
+async def test_description_and_selector_translations(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    # async_get_all_descriptions would also load the services.yaml of light and
+    # select, whose supported_features checks import components (conversation)
+    # that are not installed here. Load and validate only ours, as it does.
+    integration = await async_get_integration(hass, DOMAIN)
+    services = await hass.async_add_executor_job(service_helper._load_services_file, integration)
+    fields = services[SERVICE_SET_ASSUMED_STATE]["fields"]
+    assert set(fields) == {
+        "device_id",
+        "power",
+        "color",
+        "brightness_level",
+        "transition",
+        "ldr",
+        "region",
+    }
+    selects = {
+        name: field["selector"]["select"]
+        for name, field in fields.items()
+        if "select" in field["selector"]
+    }
+    assert set(selects) == {"color", "transition", "region"}
+    for language in ("en", "de"):
+        translations = await async_get_translations(hass, language, "selector", {DOMAIN})
+        for select in selects.values():
+            key = select["translation_key"]
+            for option in select["options"]:
+                label = f"component.{DOMAIN}.selector.{key}.options.{option}"
+                assert label in translations, f"{language}: {label} missing"
 ```
 
 **Step 2: Test laufen lassen**
@@ -4708,7 +4848,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 
-from .const import DOMAIN, SERVICE_SET_ASSUMED_STATE
+from .const import DOMAIN, MAX_BRIGHTNESS_STEPS, SERVICE_SET_ASSUMED_STATE
 from .coordinator import CltDevice
 from .protocol import COLOR_HS, REGIONS, TRANSITION_COMMANDS, Command
 
@@ -4721,7 +4861,10 @@ SCHEMA = vol.Schema(
         vol.Required("device_id"): cv.string,
         vol.Optional("power"): cv.boolean,
         vol.Optional("color"): vol.In(COLOR_NAMES),
-        vol.Optional("brightness_level"): vol.All(vol.Coerce(int), vol.Range(min=1, max=64)),
+        # The upper bound of one clock is its steps option, checked in the handler.
+        vol.Optional("brightness_level"): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=MAX_BRIGHTNESS_STEPS)
+        ),
         vol.Optional("transition"): vol.In(TRANSITION_NAMES),
         vol.Optional("ldr"): cv.boolean,
         vol.Optional("region"): vol.In(REGION_NAMES),
@@ -4733,6 +4876,7 @@ def _device_for(hass: HomeAssistant, device_id: str) -> CltDevice:
     if (device := dr.async_get(hass).async_get(device_id)) is not None:
         for entry_id in device.config_entries:
             entry = hass.config_entries.async_get_entry(entry_id)
+            # runtime_data only exists while the entry is loaded.
             if entry is not None and entry.domain == DOMAIN and hasattr(entry, "runtime_data"):
                 return entry.runtime_data
     raise ServiceValidationError(
@@ -4760,7 +4904,18 @@ def async_register_services(hass: HomeAssistant) -> None:
         if "transition" in call.data:
             changes["transition"] = Command[call.data["transition"].upper()]
         if "brightness_level" in call.data:
-            changes["level"] = min(call.data["brightness_level"], device.steps)
+            level = call.data["brightness_level"]
+            if level > device.steps:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="invalid_level",
+                    translation_placeholders={
+                        "name": device.name,
+                        "level": str(level),
+                        "steps": str(device.steps),
+                    },
+                )
+            changes["level"] = level
         device.set_assumed(**changes)
 
     hass.services.async_register(DOMAIN, SERVICE_SET_ASSUMED_STATE, set_assumed_state, schema=SCHEMA)
@@ -4793,6 +4948,7 @@ set_assumed_state:
     transition:
       selector:
         select:
+          translation_key: transition
           options: [normal, fade, matrix, slide]
     ldr:
       selector:
@@ -4804,8 +4960,9 @@ set_assumed_state:
           options: [de, de_sw, de_ba, de_sa, ch, ch_x, en, fr, it, nl, es]
 ```
 
-Für `translation_key: color` und `translation_key: region` in beiden Übersetzungsdateien unter der
-obersten Ebene ergänzen:
+Für die `translation_key`s `color`, `transition` und `region` in beiden Übersetzungsdateien unter der
+obersten Ebene ergänzen (Task 9 zeigt die vollständigen Dateien), dazu unter `exceptions` die Meldung
+für eine Helligkeitsstufe über den Stufen der Uhr:
 
 ```json
 "selector": {
@@ -4815,17 +4972,26 @@ obersten Ebene ergänzen:
       "white": "White", "light_blue": "Light blue", "yellow": "Yellow", "rainbow": "Rainbow"
     }
   },
+  "transition": {
+    "options": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
+  },
   "region": {
     "options": {
       "de": "DE", "de_sw": "DE SW", "de_ba": "DE BA", "de_sa": "DE SA", "ch": "CH", "ch_x": "CH X",
       "en": "EN", "fr": "FR", "it": "IT", "nl": "NL", "es": "ES"
     }
   }
-}
+},
 ```
 
-(Deutsch: Rot, Grün, Dunkelblau, Pink, Weiß, Hellblau, Gelb, Regenbogen. Die Regionen heißen in beiden
-Sprachen wie auf der Uhr, ihre genaue Bedeutung ist nicht bestätigt.)
+```json
+"invalid_level": { "message": "Brightness level {level} is outside 1..{steps} of {name}." },
+```
+
+(Deutsch: Rot, Grün, Dunkelblau, Pink, Weiß, Hellblau, Gelb, Regenbogen; Meldung „Helligkeitsstufe
+{level} liegt außerhalb von 1..{steps} für {name}.“ Die Regionen heißen in beiden Sprachen wie auf der
+Uhr, ihre genaue Bedeutung ist nicht bestätigt. Der Config Flow (Task 16) nutzt den Selector `region`
+ebenfalls.)
 
 **Step 5: In `__init__.py` registrieren**
 
@@ -4834,7 +5000,7 @@ from .services import async_register_services
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up services and frontend once for all clocks."""
+    """Set up services once for all clocks."""
     async_register_services(hass)
     return True
 ```
