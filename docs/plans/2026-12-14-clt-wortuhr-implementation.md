@@ -5972,6 +5972,18 @@ async def test_diagnostics_redacts_address(
     assert result["state"]["region"] == "DE"
     assert result["history"] == [{"time": 1.0, "command": "POWER"}]
     assert result["connected"] is True
+    assert result["loaded"] is True
+
+
+async def test_diagnostics_of_unloaded_entry(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    result = await async_get_config_entry_diagnostics(hass, setup_entry)
+    assert ADDRESS not in str(result)
+    assert result["loaded"] is False
+    assert result["entry"]["data"]["initial_region"] == "DE"
+    assert "state" not in result
 ```
 
 **Step 2: Test laufen lassen** → FAIL (`ModuleNotFoundError`)
@@ -5997,12 +6009,17 @@ TO_REDACT = {"address", "unique_id"}
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: CltConfigEntry) -> dict[str, Any]:
     """Return diagnostics for one clock."""
-    device = entry.runtime_data
+    redacted = async_redact_data(
+        {"unique_id": entry.unique_id, "data": dict(entry.data), "options": dict(entry.options)},
+        TO_REDACT,
+    )
+    # An unloaded entry (setup failed or not yet retried) has no runtime data.
+    device = getattr(entry, "runtime_data", None)
+    if device is None:
+        return {"entry": redacted, "loaded": False}
     return {
-        "entry": async_redact_data(
-            {"unique_id": entry.unique_id, "data": dict(entry.data), "options": dict(entry.options)},
-            TO_REDACT,
-        ),
+        "entry": redacted,
+        "loaded": True,
         "state": device.state.to_dict(),
         "steps": device.steps,
         "keep_connected": device.keep_connected,

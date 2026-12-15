@@ -19,3 +19,15 @@ async def test_diagnostics_redacts_address(
     assert result["state"]["region"] == "DE"
     assert result["history"] == [{"time": 1.0, "command": "POWER"}]
     assert result["connected"] is True
+    assert result["loaded"] is True
+
+
+async def test_diagnostics_of_unloaded_entry(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    result = await async_get_config_entry_diagnostics(hass, setup_entry)
+    assert ADDRESS not in str(result)
+    assert result["loaded"] is False
+    assert result["entry"]["data"]["initial_region"] == "DE"
+    assert "state" not in result
