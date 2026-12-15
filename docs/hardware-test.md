@@ -6,35 +6,41 @@ Die IR-Fernbedienung bereitlegen.
 
 ## T1 Scan
 `uv run tools/clt_probe.py scan`
-- Name: ________  MAC: ________  RSSI: ____
-- service_uuids im Advertisement (enthält `0000ffe0-…`?): ________
+- Name: `BT22191` (beworben als `BT22191\r\n`)  MAC: `20:91:48:2C:85:F8`  RSSI: −57 … −58
+- service_uuids im Advertisement (enthält `0000ffe0-…`?): ja, nur `0000ffe0-…`
 
 ## T2 GATT-Dienste
 `uv run tools/clt_probe.py services <MAC>`
-- Eigenschaften von `0000ffe1-…` (erwartet: `write-without-response`, `notify`): ________
+- Eigenschaften von `0000ffe1-…` (erwartet: `write-without-response`, `notify`): `read`, `write-without-response`, `notify`.
+  Verbindungsaufbau unter Windows 1,3 – 3 s.
 
 ## T3 Grundfunktion
 `uv run tools/clt_probe.py send <MAC> power --delay 2000` zweimal ausführen.
-- Uhr geht aus und wieder an? ________
+- Uhr geht aus und wieder an? ja
 
 ## T4 Rückmeldungen
 `uv run tools/clt_probe.py listen <MAC> --seconds 120`, währenddessen Tasten auf der IR-Fernbedienung drücken.
 Danach `send <MAC> red green --listen 10`.
 Für diesen Test `listen` und `send` verwenden, nicht `repl`: Nach einem Reconnect im REPL sind die
 Notifications nicht mehr aktiv.
-- Kommen NOTIFY-Zeilen? Inhalt: ________
+- Kommen NOTIFY-Zeilen? Inhalt: nein. Weder bei IR-Tasten (Farbe, Stunde ±, Helligkeit) noch nach
+  eigenen Befehlen. Die IR-Fernbedienung funktioniert bei bestehender BLE-Verbindung.
 
 ## T5 Helligkeitsstufen
 `uv run tools/clt_probe.py repl <MAC>`, dann:
 1. `darker*30` → Uhr steht sicher am Minimum
 2. `brighter` einzeln senden und mitzählen, bis sich nichts mehr ändert
-- Anzahl sichtbarer Stufen (inkl. Minimum): ________
-- Verhalten beim weiteren `darker` am Minimum (bleibt / springt): ________
-- Verhalten beim weiteren `brighter` am Maximum (bleibt / springt): ________
+- Wirkt nur bei manueller Helligkeit (`ldr` auf M). Bei LDR = A ändert sich nichts sichtbar.
+  Die Uhr zeigt die Stufe kurz als Balkengrafik an.
+- Anzahl sichtbarer Stufen (inkl. Minimum): 10 (dunkelste Stufe „aus“ + 9 Stufen; vom Minimum aus
+  ist nach 9 × `brighter` das Maximum erreicht)
+- Verhalten beim weiteren `darker` am Minimum (bleibt / springt): bleibt
+- Verhalten beim weiteren `brighter` am Maximum (bleibt / springt): bleibt
 
 ## T6 Farbe bei ausgeschalteter Uhr
 `repl`: `power` (Uhr aus), dann `red`.
-- Geht die Uhr dabei an? ________
+- Geht die Uhr dabei an? nein. Die Farbe wird im ausgeschalteten Zustand auch nicht übernommen:
+  nach `power` leuchtete die Uhr in der vorherigen Farbe (blau), nicht rot.
 
 ## T7 Minimale Befehlspause
 `repl`: `delay 300`, `darker*30`, `delay <d>`, `brighter*3`. Zählen, ob genau 3 Stufen heller.
@@ -43,31 +49,48 @@ Die SENT-Zeilen zeigen den tatsächlich gemessenen Abstand (`+…ms`). Den Wert 
 eintragen, nicht `d`. Die 1. Zeile misst den Abstand zur vorherigen Eingabe.
 Windows rundet kurze Pausen auf etwa 16 ms auf. Home Assistant nutzt einen anderen Bluetooth-Stack,
 der Wert ist deshalb nur ein Richtwert.
-- Kleinste gemessene Pause ohne verlorene Befehle: ____ ms → Default = doppelter Wert, mind. 100 ms
+Gemessen mit `hour_plus`/`hour_minus` × 3 statt Helligkeit (Uhrzeit ablesbar):
+~110 ms: 3/3, ~60 ms: 3/3, ~25 – 31 ms: 2/3.
+- Kleinste gemessene Pause ohne verlorene Befehle: 60 ms → Default = doppelter Wert, mind. 100 ms
+  → 150 ms bleibt (Reserve für den BLE-Stack von HA)
 
 ## T8 Bedeutung von Region, Mode, Time, Seconds
 Jede Taste einmal per `repl` senden und beobachten.
-- region: ________
-- mode: ________
-- time: ________
-- seconds: ________
+Gemeinsames Muster bei `region`, `ldr`: Der 1. Druck zeigt nur die aktuelle Einstellung, jeder
+weitere Druck innerhalb von ~1,5 s schaltet weiter. Danach kehrt die Anzeige von selbst zur Uhrzeit zurück.
+- region: Sprache/Schreibweise, 11 Einträge im Kreis:
+  DE → DE SW → DE BA → DE SA → CH → CH X → EN → FR → IT → NL → ES → DE
+- mode: öffnet ein Einstellungsmenü (Anzeige „A“, weiter u. a. „C/O∃“, „RSNO“), das nicht von
+  selbst schließt. `time` verlässt es. Bedeutung der Menüpunkte unbekannt.
+- time: zurück zur Uhrzeitanzeige, beendet auch das `mode`-Menü
+- seconds: zeigt einige Sekunden lang die laufenden Sekunden, dann zurück zur Uhrzeit. Kein
+  dauerhafter Schalter.
+- ldr: 1. Druck zeigt „A“ (automatisch) bzw. „M“ (manuell), 2. Druck schaltet um.
 
 ## T9 Dauerverbindung
 `uv run tools/clt_probe.py listen <MAC> --seconds 900`
 Ein Verbindungsabbruch durch das Modul erscheint als `DISCONNECTED (link lost …)`.
 `disconnected (requested)` am Ende ist das normale Beenden.
-- Trennt das Modul von sich aus? Nach wie vielen Sekunden? ________
-- Funktioniert die IR-Fernbedienung, solange BLE verbunden ist? ________
+- Trennt das Modul von sich aus? Nach wie vielen Sekunden? nein, 900 s ohne Abbruch
+- Funktioniert die IR-Fernbedienung, solange BLE verbunden ist? ja (in T4 geprüft)
 
 ## T10 Zustand nach Stromausfall
 Uhr kurz vom Strom trennen.
-- Zustand danach (an/aus, Farbe, Helligkeit, LDR, Sekunden): ________
+- Zustand danach (an/aus, Farbe, Helligkeit, LDR, Sekunden): alles erhalten (an, blau, maximale
+  Helligkeit, LDR = M, Region DE). Nur die Uhrzeit startet mit einem Standardwert, bis das
+  Funksignal empfangen wird.
 
 ## Ergebnis → Defaults
 
 | Konstante | Datei | Wert vorher | Wert nachher |
 |---|---|---|---|
-| `DEFAULT_BRIGHTNESS_STEPS` | `const.py` | 10 | |
-| `DEFAULT_COMMAND_DELAY_MS` | `const.py` | 150 | |
-| Farbe schaltet ein | `light.py` `async_turn_on` | nein | |
-| Notifications auswerten | Design | nein | |
+| `DEFAULT_BRIGHTNESS_STEPS` | `const.py` | 10 | 10 (Minimum wirkt wie „aus“) |
+| `DEFAULT_COMMAND_DELAY_MS` | `const.py` | 150 | 150 (Ausfälle erst unter ~60 ms) |
+| Farbe schaltet ein | `light.py` `async_turn_on` | nein | nein, Farbe wird bei „aus“ ignoriert |
+| Notifications auswerten | Design | nein | nein, das Modul sendet nichts |
+| `seconds` | Design | Schalter | Taste (nur kurze Anzeige) |
+| `ldr` umschalten | Design | 1 × `ldr` | 2 × `ldr` (1. Druck zeigt nur an) |
+| Helligkeit setzen | Design | direkt | nur bei LDR = M wirksam |
+| Region | Design | rohe Taste | Auswahlliste, 11 Einträge |
+
+Getestet am 2026-12-15 mit `BT22191`, Windows 11, bleak 3.1.0.
