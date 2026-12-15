@@ -10,13 +10,13 @@
         "title": "CLT word clock {name}",
         "description": "Address: {address}\nSignal: {rssi} dBm",
         "menu_options": {
-          "identify": "Identify (the clock flickers four times)",
+          "identify": "Identify (the clock toggles on and off four times)",
           "initial_state": "Continue"
         }
       },
       "identify": {
         "title": "Identify",
-        "description": "The clock flickers four times. Submit to return."
+        "description": "The clock toggles on and off four times. Submit to return."
       },
       "initial_state": {
         "title": "Current state",

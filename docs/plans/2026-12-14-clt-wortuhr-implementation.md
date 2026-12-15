@@ -5962,13 +5962,13 @@ In beiden Dateien unter `config` bzw. `options` ändern und ergänzen (Task 9 ze
 Dateien). Englisch:
 
 ```json
-"identify": "Identify (the clock flickers four times)",
+"identify": "Identify (the clock toggles on and off four times)",
 ```
 
 ```json
 "identify": {
   "title": "Identify",
-  "description": "The clock flickers four times. Submit to return."
+  "description": "The clock toggles on and off four times. Submit to return."
 },
 ```
 
@@ -5994,8 +5994,8 @@ Unter `options.step.init` `"title": "Settings"` und unter `options`:
 "error": { "invalid_steps": "Enter a whole number." }
 ```
 
-(Deutsch: Menüpunkt „Identifizieren (die Uhr blinkt viermal)“, Beschreibung „Die Uhr blinkt viermal.
-Absenden, um zurückzukehren.“; an die Beschreibung von `initial_state` „Wenn du Identifizieren benutzt
+(Deutsch: Menüpunkt „Identifizieren (die Uhr schaltet viermal zwischen an und aus um)“, Beschreibung „Die Uhr
+schaltet viermal zwischen an und aus um. Absenden, um zurückzukehren.“; an die Beschreibung von `initial_state` „Wenn du Identifizieren benutzt
 hast, prüfe, ob die Uhr an ist.“ anhängen; „Identifizieren wurde unterbrochen. Die Uhr wurde
 möglicherweise umgeschaltet; prüfe, ob sie an ist.“, „Die Einrichtung dieser Uhr läuft bereits.“,
 Titel „Einstellungen“, „Bitte eine ganze Zahl eingeben.“) `test_flow_translations` prüft die Schlüssel in

@@ -33,7 +33,7 @@ Alternativ „Integration hinzufügen“ → „CLT Wortuhr“ wählen. Dann ers
 
 Die Einrichtung zeigt Name, Adresse und Signalstärke der Uhr. Danach gibt es zwei Möglichkeiten:
 
-- **Identifizieren:** Die Uhr schaltet sich viermal aus und ein. So lässt sich prüfen, welche Uhr gemeint ist.
+- **Identifizieren:** Die Uhr schaltet viermal zwischen an und aus um. So lässt sich prüfen, welche Uhr gemeint ist.
 - **Weiter:** Die Uhr wird eingerichtet.
 
 Im letzten Schritt gibt man an, was die Uhr gerade zeigt. Abgefragt werden Ein/Aus, Lichtsensor (automatisch oder manuell) und Region.

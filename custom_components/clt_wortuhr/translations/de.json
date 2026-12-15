@@ -10,13 +10,13 @@
         "title": "CLT-Wortuhr {name}",
         "description": "Adresse: {address}\nSignal: {rssi} dBm",
         "menu_options": {
-          "identify": "Identifizieren (die Uhr blinkt viermal)",
+          "identify": "Identifizieren (die Uhr schaltet viermal zwischen an und aus um)",
           "initial_state": "Weiter"
         }
       },
       "identify": {
         "title": "Identifizieren",
-        "description": "Die Uhr blinkt viermal. Absenden, um zurückzukehren."
+        "description": "Die Uhr schaltet viermal zwischen an und aus um. Absenden, um zurückzukehren."
       },
       "initial_state": {
         "title": "Aktueller Zustand",
