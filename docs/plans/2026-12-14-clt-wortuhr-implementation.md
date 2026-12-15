@@ -2415,6 +2415,9 @@ Expected: `enable_bluetooth` und `mock_bluetooth_adapters` erscheinen. Heißen s
 
 **Step 2: `tests/ha/conftest.py`**
 
+Vorab: Der Bluetooth-Test-Stack braucht `aiousbwatcher` und `pyserial` (nicht in
+pytest-homeassistant-custom-component enthalten): `uv add --dev aiousbwatcher pyserial`.
+
 ```python
 """Fixtures for Home Assistant level tests."""
 
@@ -2466,7 +2469,7 @@ def make_service_info(address: str = ADDRESS, name: str = NAME) -> BluetoothServ
         rssi=-60,
         manufacturer_data={},
         service_data={},
-        service_uuids=[],
+        service_uuids=[SERVICE_UUID],
         source="local",
         device=device,
         advertisement=advertisement,
