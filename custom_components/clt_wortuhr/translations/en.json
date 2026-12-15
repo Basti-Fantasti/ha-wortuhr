@@ -104,6 +104,8 @@
   },
   "exceptions": {
     "clock_off": { "message": "{name} is off. Switch it on first." },
+    "device_busy": { "message": "{name} is busy sending commands. Try again." },
+    "device_not_loaded": { "message": "{name} is not loaded." },
     "invalid_level": { "message": "Brightness level {level} is outside 1..{steps} of {name}." },
     "send_failed": { "message": "Could not send to {name}: {error}" },
     "unknown_device": { "message": "Device {device_id} is not a set-up CLT clock." },
@@ -129,7 +131,7 @@
   "services": {
     "set_assumed_state": {
       "name": "Set assumed state",
-      "description": "Correct what Home Assistant believes the clock shows. Sends nothing to the clock.",
+      "description": "Correct what Home Assistant believes the clock shows. The given values are taken as they are. Sends nothing to the clock.",
       "fields": {
         "device_id": { "name": "Clock", "description": "The clock to correct." },
         "power": { "name": "On", "description": "Clock is on." },

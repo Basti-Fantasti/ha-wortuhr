@@ -4,7 +4,8 @@ set_assumed_state:
       required: true
       selector:
         device:
-          integration: clt_wortuhr
+          filter:
+            - integration: clt_wortuhr
     power:
       selector:
         boolean:
@@ -14,6 +15,7 @@ set_assumed_state:
           translation_key: color
           options: [red, green, dark_blue, pink, white, light_blue, yellow, rainbow]
     brightness_level:
+      # 64 is the highest steps option; the handler checks the steps of the clock.
       selector:
         number:
           min: 1

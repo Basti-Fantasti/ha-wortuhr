@@ -1,7 +1,12 @@
 """Tests for the set_assumed_state service."""
 
+import asyncio
+from pathlib import Path
+from unittest.mock import patch
+
 import pytest
 import voluptuous as vol
+import yaml
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
@@ -13,8 +18,13 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.clt_wortuhr.const import DOMAIN, SERVICE_SET_ASSUMED_STATE
 from custom_components.clt_wortuhr.protocol import Command
+from custom_components.clt_wortuhr.services import COLOR_NAMES, REGION_NAMES, TRANSITION_NAMES
 
-from .conftest import ADDRESS, FakeClient
+from .conftest import ADDRESS, FakeClient, wait_until_held
+
+SERVICES_YAML = (
+    Path(__file__).parents[2] / "custom_components" / DOMAIN / "services.yaml"
+)
 
 
 def _device_id(hass: HomeAssistant) -> str:
@@ -27,9 +37,13 @@ async def _call(hass: HomeAssistant, data: dict) -> None:
     await hass.services.async_call(DOMAIN, SERVICE_SET_ASSUMED_STATE, data, blocking=True)
 
 
-async def test_set_assumed_state_sends_nothing(
+async def test_set_assumed_state_overwrites_verbatim_and_sends_nothing(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
+    # The user is the authority: every given field is stored exactly as given,
+    # even a combination the remote could not produce (a brightness level while
+    # the clock is off and the light sensor controls the brightness). The
+    # service corrects the assumed state only and sends nothing.
     await _call(
         hass,
         {
@@ -63,6 +77,11 @@ async def test_partial_update_keeps_other_fields(
         before.region,
     )
     assert fake_clients[0].sent == []
+
+
+async def test_dark_blue_maps_to_command(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    await _call(hass, {"device_id": _device_id(hass), "color": "dark_blue"})
+    assert setup_entry.runtime_data.state.color is Command.DARK_BLUE
 
 
 async def test_level_above_steps_is_rejected(
@@ -99,28 +118,115 @@ async def test_invalid_values(
     assert setup_entry.runtime_data.state == before
 
 
+async def test_device_id_list_is_rejected(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    before = setup_entry.runtime_data.state
+    with pytest.raises(vol.Invalid):
+        await _call(hass, {"device_id": [_device_id(hass)], "power": False})
+    assert setup_entry.runtime_data.state == before
+
+
 async def test_unknown_device(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
     with pytest.raises(ServiceValidationError) as err:
         await _call(hass, {"device_id": "nope", "power": True})
     assert err.value.translation_key == "unknown_device"
 
 
-async def test_unloaded_clock_is_unknown(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+async def test_unloaded_clock_is_not_loaded(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
     device_id = _device_id(hass)
     assert await hass.config_entries.async_unload(setup_entry.entry_id)
     with pytest.raises(ServiceValidationError) as err:
         await _call(hass, {"device_id": device_id, "power": True})
-    assert err.value.translation_key == "unknown_device"
+    assert err.value.translation_key == "device_not_loaded"
+    assert err.value.translation_placeholders == {"name": setup_entry.title}
+
+
+async def _hold_region_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, client: FakeClient
+) -> asyncio.Task[None]:
+    """Start a REGION sequence DE -> CH and pause it after two presses."""
+    client.hold_after = 2
+    task = hass.async_create_task(setup_entry.runtime_data.async_set_region("CH"))
+    await wait_until_held(client)
+    return task
+
+
+async def test_correction_waits_for_running_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    sequence = await _hold_region_sequence(hass, setup_entry, fake_clients[0])
+    try:
+        service = hass.async_create_task(
+            _call(hass, {"device_id": _device_id(hass), "region": "fr"})
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not service.done()
+    finally:
+        fake_clients[0].release()
+        await sequence
+    await service
+    # The correction is applied after the sequence, so it wins.
+    assert setup_entry.runtime_data.state.region == "FR"
+
+
+async def test_correction_times_out_while_busy(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    sequence = await _hold_region_sequence(hass, setup_entry, fake_clients[0])
+    try:
+        with (
+            patch("custom_components.clt_wortuhr.coordinator.ASSUMED_STATE_TIMEOUT", 0.01),
+            pytest.raises(ServiceValidationError) as err,
+        ):
+            await _call(hass, {"device_id": _device_id(hass), "region": "fr"})
+    finally:
+        fake_clients[0].release()
+        await sequence
+    assert err.value.translation_key == "device_busy"
+    assert err.value.translation_placeholders == {"name": setup_entry.title}
+    assert setup_entry.runtime_data.state.region == "CH"
+
+
+async def test_invalid_level_does_not_wait_for_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    sequence = await _hold_region_sequence(hass, setup_entry, fake_clients[0])
+    steps = setup_entry.runtime_data.steps
+    try:
+        async with asyncio.timeout(1):
+            with pytest.raises(ServiceValidationError) as err:
+                await _call(hass, {"device_id": _device_id(hass), "brightness_level": steps + 1})
+    finally:
+        fake_clients[0].release()
+        await sequence
+    assert err.value.translation_key == "invalid_level"
+
+
+def test_services_yaml_options_match_codes() -> None:
+    fields = yaml.safe_load(SERVICES_YAML.read_text(encoding="utf-8"))[SERVICE_SET_ASSUMED_STATE][
+        "fields"
+    ]
+    # The colors are listed in the order of the remote keys, not of COLOR_HS.
+    assert sorted(fields["color"]["selector"]["select"]["options"]) == sorted(COLOR_NAMES)
+    assert fields["transition"]["selector"]["select"]["options"] == TRANSITION_NAMES
+    assert fields["region"]["selector"]["select"]["options"] == REGION_NAMES
 
 
 async def test_description_and_selector_translations(
     hass: HomeAssistant, setup_entry: MockConfigEntry
 ) -> None:
-    # async_get_all_descriptions would also load the services.yaml of light and
-    # select, whose supported_features checks import components (conversation)
-    # that are not installed here. Load and validate only ours, as it does.
+    # async_get_all_descriptions also loads the services.yaml of light and
+    # select, whose supported_features checks import ai_task, conversation and
+    # camera; their requirements (hassil, turbojpeg, ...) are not installed
+    # here. Load and validate only ours, as it does. An invalid file is logged
+    # and loads as an empty dict.
     integration = await async_get_integration(hass, DOMAIN)
     services = await hass.async_add_executor_job(service_helper._load_services_file, integration)
+    assert services
     fields = services[SERVICE_SET_ASSUMED_STATE]["fields"]
     assert set(fields) == {
         "device_id",
@@ -131,6 +237,7 @@ async def test_description_and_selector_translations(
         "ldr",
         "region",
     }
+    assert fields["device_id"]["selector"]["device"]["filter"] == [{"integration": DOMAIN}]
     selects = {
         name: field["selector"]["select"]
         for name, field in fields.items()

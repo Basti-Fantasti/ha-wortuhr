@@ -6,6 +6,7 @@ from typing import Any
 
 import voluptuous as vol
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
@@ -38,9 +39,15 @@ def _device_for(hass: HomeAssistant, device_id: str) -> CltDevice:
     if (device := dr.async_get(hass).async_get(device_id)) is not None:
         for entry_id in device.config_entries:
             entry = hass.config_entries.async_get_entry(entry_id)
-            # runtime_data only exists while the entry is loaded.
-            if entry is not None and entry.domain == DOMAIN and hasattr(entry, "runtime_data"):
-                return entry.runtime_data
+            if entry is None or entry.domain != DOMAIN:
+                continue
+            if entry.state is not ConfigEntryState.LOADED:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="device_not_loaded",
+                    translation_placeholders={"name": entry.title},
+                )
+            return entry.runtime_data
     raise ServiceValidationError(
         translation_domain=DOMAIN,
         translation_key="unknown_device",
@@ -52,8 +59,10 @@ def _device_for(hass: HomeAssistant, device_id: str) -> CltDevice:
 def async_register_services(hass: HomeAssistant) -> None:
     """Register services once for the whole integration."""
 
-    @callback
-    def set_assumed_state(call: ServiceCall) -> None:
+    async def set_assumed_state(call: ServiceCall) -> None:
+        # The user is the authority: the given fields are stored verbatim, even
+        # combinations the remote could not produce. Everything is validated
+        # before waiting for a running sequence.
         device = _device_for(hass, call.data["device_id"])
         changes: dict[str, Any] = {}
         for key in ("power", "ldr"):
@@ -78,6 +87,6 @@ def async_register_services(hass: HomeAssistant) -> None:
                     },
                 )
             changes["level"] = level
-        device.set_assumed(**changes)
+        await device.async_set_assumed(**changes)
 
     hass.services.async_register(DOMAIN, SERVICE_SET_ASSUMED_STATE, set_assumed_state, schema=SCHEMA)

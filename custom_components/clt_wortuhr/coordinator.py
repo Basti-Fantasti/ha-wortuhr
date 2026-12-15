@@ -38,6 +38,8 @@ _LOGGER = logging.getLogger(__name__)
 
 STORAGE_VERSION = 1
 SAVE_DELAY = 5
+# Seconds a state correction waits for a running power, LDR or REGION sequence.
+ASSUMED_STATE_TIMEOUT = 30
 
 
 def storage_key(entry_id: str) -> str:
@@ -265,6 +267,24 @@ class CltDevice:
     def set_assumed(self, **changes: Any) -> None:
         """Overwrite parts of the assumed state without sending anything."""
         self._set_state(replace(self.state, **changes))
+
+    async def async_set_assumed(self, **changes: Any) -> None:
+        """Overwrite parts of the assumed state once no sequence is running.
+
+        A power, LDR or REGION sequence sets the state it planned when it ends.
+        Waiting for the sequence lock applies the correction after that, so the
+        correction wins.
+        """
+        try:
+            async with asyncio.timeout(ASSUMED_STATE_TIMEOUT):
+                async with self._sequence_lock:
+                    self.set_assumed(**changes)
+        except TimeoutError as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="device_busy",
+                translation_placeholders={"name": self.name},
+            ) from err
 
     # -------------------------------------------------------------- internal
 

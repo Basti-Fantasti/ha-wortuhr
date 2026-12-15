@@ -2259,6 +2259,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
   },
   "exceptions": {
     "clock_off": { "message": "{name} is off. Switch it on first." },
+    "device_busy": { "message": "{name} is busy sending commands. Try again." },
+    "device_not_loaded": { "message": "{name} is not loaded." },
     "invalid_level": { "message": "Brightness level {level} is outside 1..{steps} of {name}." },
     "send_failed": { "message": "Could not send to {name}: {error}" },
     "unknown_device": { "message": "Device {device_id} is not a set-up CLT clock." },
@@ -2284,7 +2286,7 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
   "services": {
     "set_assumed_state": {
       "name": "Set assumed state",
-      "description": "Correct what Home Assistant believes the clock shows. Sends nothing to the clock.",
+      "description": "Correct what Home Assistant believes the clock shows. The given values are taken as they are. Sends nothing to the clock.",
       "fields": {
         "device_id": { "name": "Clock", "description": "The clock to correct." },
         "power": { "name": "On", "description": "Clock is on." },
@@ -2408,6 +2410,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
   },
   "exceptions": {
     "clock_off": { "message": "{name} ist ausgeschaltet. Bitte zuerst einschalten." },
+    "device_busy": { "message": "{name} sendet gerade Befehle. Bitte erneut versuchen." },
+    "device_not_loaded": { "message": "{name} ist nicht geladen." },
     "invalid_level": { "message": "Helligkeitsstufe {level} liegt außerhalb von 1..{steps} für {name}." },
     "send_failed": { "message": "Senden an {name} fehlgeschlagen: {error}" },
     "unknown_device": { "message": "Gerät {device_id} ist keine eingerichtete CLT-Uhr." },
@@ -2433,7 +2437,7 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
   "services": {
     "set_assumed_state": {
       "name": "Angenommenen Zustand setzen",
-      "description": "Korrigiert, was Home Assistant über die Uhr annimmt. Sendet nichts an die Uhr.",
+      "description": "Korrigiert, was Home Assistant über die Uhr annimmt. Die angegebenen Werte werden unverändert übernommen. Sendet nichts an die Uhr.",
       "fields": {
         "device_id": { "name": "Uhr", "description": "Die zu korrigierende Uhr." },
         "power": { "name": "An", "description": "Uhr ist an." },
@@ -3521,7 +3525,6 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN
 from .coordinator import STORAGE_VERSION, CltDevice, storage_key
-from .services import async_register_services
 
 PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.LIGHT, Platform.SELECT, Platform.SWITCH]
 
@@ -3531,8 +3534,7 @@ type CltConfigEntry = ConfigEntry[CltDevice]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up services once for all clocks."""
-    async_register_services(hass)
+    """Set up the integration once, before any clock."""
     return True
 
 
@@ -4674,6 +4676,7 @@ git commit -m "Add button entities for all remote keys"
 **Files:**
 - Create: `custom_components/clt_wortuhr/services.py`
 - Create: `custom_components/clt_wortuhr/services.yaml`
+- Modify: `custom_components/clt_wortuhr/coordinator.py` (`async_set_assumed`)
 - Modify: `custom_components/clt_wortuhr/__init__.py` (`async_setup`)
 - Test: `tests/ha/test_services.py`
 
@@ -4682,8 +4685,13 @@ git commit -m "Add button entities for all remote keys"
 ```python
 """Tests for the set_assumed_state service."""
 
+import asyncio
+from pathlib import Path
+from unittest.mock import patch
+
 import pytest
 import voluptuous as vol
+import yaml
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
@@ -4695,8 +4703,13 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.clt_wortuhr.const import DOMAIN, SERVICE_SET_ASSUMED_STATE
 from custom_components.clt_wortuhr.protocol import Command
+from custom_components.clt_wortuhr.services import COLOR_NAMES, REGION_NAMES, TRANSITION_NAMES
 
-from .conftest import ADDRESS, FakeClient
+from .conftest import ADDRESS, FakeClient, wait_until_held
+
+SERVICES_YAML = (
+    Path(__file__).parents[2] / "custom_components" / DOMAIN / "services.yaml"
+)
 
 
 def _device_id(hass: HomeAssistant) -> str:
@@ -4709,9 +4722,13 @@ async def _call(hass: HomeAssistant, data: dict) -> None:
     await hass.services.async_call(DOMAIN, SERVICE_SET_ASSUMED_STATE, data, blocking=True)
 
 
-async def test_set_assumed_state_sends_nothing(
+async def test_set_assumed_state_overwrites_verbatim_and_sends_nothing(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
+    # The user is the authority: every given field is stored exactly as given,
+    # even a combination the remote could not produce (a brightness level while
+    # the clock is off and the light sensor controls the brightness). The
+    # service corrects the assumed state only and sends nothing.
     await _call(
         hass,
         {
@@ -4745,6 +4762,11 @@ async def test_partial_update_keeps_other_fields(
         before.region,
     )
     assert fake_clients[0].sent == []
+
+
+async def test_dark_blue_maps_to_command(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    await _call(hass, {"device_id": _device_id(hass), "color": "dark_blue"})
+    assert setup_entry.runtime_data.state.color is Command.DARK_BLUE
 
 
 async def test_level_above_steps_is_rejected(
@@ -4781,28 +4803,115 @@ async def test_invalid_values(
     assert setup_entry.runtime_data.state == before
 
 
+async def test_device_id_list_is_rejected(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    before = setup_entry.runtime_data.state
+    with pytest.raises(vol.Invalid):
+        await _call(hass, {"device_id": [_device_id(hass)], "power": False})
+    assert setup_entry.runtime_data.state == before
+
+
 async def test_unknown_device(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
     with pytest.raises(ServiceValidationError) as err:
         await _call(hass, {"device_id": "nope", "power": True})
     assert err.value.translation_key == "unknown_device"
 
 
-async def test_unloaded_clock_is_unknown(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+async def test_unloaded_clock_is_not_loaded(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
     device_id = _device_id(hass)
     assert await hass.config_entries.async_unload(setup_entry.entry_id)
     with pytest.raises(ServiceValidationError) as err:
         await _call(hass, {"device_id": device_id, "power": True})
-    assert err.value.translation_key == "unknown_device"
+    assert err.value.translation_key == "device_not_loaded"
+    assert err.value.translation_placeholders == {"name": setup_entry.title}
+
+
+async def _hold_region_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, client: FakeClient
+) -> asyncio.Task[None]:
+    """Start a REGION sequence DE -> CH and pause it after two presses."""
+    client.hold_after = 2
+    task = hass.async_create_task(setup_entry.runtime_data.async_set_region("CH"))
+    await wait_until_held(client)
+    return task
+
+
+async def test_correction_waits_for_running_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    sequence = await _hold_region_sequence(hass, setup_entry, fake_clients[0])
+    try:
+        service = hass.async_create_task(
+            _call(hass, {"device_id": _device_id(hass), "region": "fr"})
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not service.done()
+    finally:
+        fake_clients[0].release()
+        await sequence
+    await service
+    # The correction is applied after the sequence, so it wins.
+    assert setup_entry.runtime_data.state.region == "FR"
+
+
+async def test_correction_times_out_while_busy(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    sequence = await _hold_region_sequence(hass, setup_entry, fake_clients[0])
+    try:
+        with (
+            patch("custom_components.clt_wortuhr.coordinator.ASSUMED_STATE_TIMEOUT", 0.01),
+            pytest.raises(ServiceValidationError) as err,
+        ):
+            await _call(hass, {"device_id": _device_id(hass), "region": "fr"})
+    finally:
+        fake_clients[0].release()
+        await sequence
+    assert err.value.translation_key == "device_busy"
+    assert err.value.translation_placeholders == {"name": setup_entry.title}
+    assert setup_entry.runtime_data.state.region == "CH"
+
+
+async def test_invalid_level_does_not_wait_for_sequence(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    sequence = await _hold_region_sequence(hass, setup_entry, fake_clients[0])
+    steps = setup_entry.runtime_data.steps
+    try:
+        async with asyncio.timeout(1):
+            with pytest.raises(ServiceValidationError) as err:
+                await _call(hass, {"device_id": _device_id(hass), "brightness_level": steps + 1})
+    finally:
+        fake_clients[0].release()
+        await sequence
+    assert err.value.translation_key == "invalid_level"
+
+
+def test_services_yaml_options_match_codes() -> None:
+    fields = yaml.safe_load(SERVICES_YAML.read_text(encoding="utf-8"))[SERVICE_SET_ASSUMED_STATE][
+        "fields"
+    ]
+    # The colors are listed in the order of the remote keys, not of COLOR_HS.
+    assert sorted(fields["color"]["selector"]["select"]["options"]) == sorted(COLOR_NAMES)
+    assert fields["transition"]["selector"]["select"]["options"] == TRANSITION_NAMES
+    assert fields["region"]["selector"]["select"]["options"] == REGION_NAMES
 
 
 async def test_description_and_selector_translations(
     hass: HomeAssistant, setup_entry: MockConfigEntry
 ) -> None:
-    # async_get_all_descriptions would also load the services.yaml of light and
-    # select, whose supported_features checks import components (conversation)
-    # that are not installed here. Load and validate only ours, as it does.
+    # async_get_all_descriptions also loads the services.yaml of light and
+    # select, whose supported_features checks import ai_task, conversation and
+    # camera; their requirements (hassil, turbojpeg, ...) are not installed
+    # here. Load and validate only ours, as it does. An invalid file is logged
+    # and loads as an empty dict.
     integration = await async_get_integration(hass, DOMAIN)
     services = await hass.async_add_executor_job(service_helper._load_services_file, integration)
+    assert services
     fields = services[SERVICE_SET_ASSUMED_STATE]["fields"]
     assert set(fields) == {
         "device_id",
@@ -4813,6 +4922,7 @@ async def test_description_and_selector_translations(
         "ldr",
         "region",
     }
+    assert fields["device_id"]["selector"]["device"]["filter"] == [{"integration": DOMAIN}]
     selects = {
         name: field["selector"]["select"]
         for name, field in fields.items()
@@ -4844,6 +4954,7 @@ from typing import Any
 
 import voluptuous as vol
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
@@ -4876,9 +4987,15 @@ def _device_for(hass: HomeAssistant, device_id: str) -> CltDevice:
     if (device := dr.async_get(hass).async_get(device_id)) is not None:
         for entry_id in device.config_entries:
             entry = hass.config_entries.async_get_entry(entry_id)
-            # runtime_data only exists while the entry is loaded.
-            if entry is not None and entry.domain == DOMAIN and hasattr(entry, "runtime_data"):
-                return entry.runtime_data
+            if entry is None or entry.domain != DOMAIN:
+                continue
+            if entry.state is not ConfigEntryState.LOADED:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="device_not_loaded",
+                    translation_placeholders={"name": entry.title},
+                )
+            return entry.runtime_data
     raise ServiceValidationError(
         translation_domain=DOMAIN,
         translation_key="unknown_device",
@@ -4890,8 +5007,10 @@ def _device_for(hass: HomeAssistant, device_id: str) -> CltDevice:
 def async_register_services(hass: HomeAssistant) -> None:
     """Register services once for the whole integration."""
 
-    @callback
-    def set_assumed_state(call: ServiceCall) -> None:
+    async def set_assumed_state(call: ServiceCall) -> None:
+        # The user is the authority: the given fields are stored verbatim, even
+        # combinations the remote could not produce. Everything is validated
+        # before waiting for a running sequence.
         device = _device_for(hass, call.data["device_id"])
         changes: dict[str, Any] = {}
         for key in ("power", "ldr"):
@@ -4916,9 +5035,36 @@ def async_register_services(hass: HomeAssistant) -> None:
                     },
                 )
             changes["level"] = level
-        device.set_assumed(**changes)
+        await device.async_set_assumed(**changes)
 
     hass.services.async_register(DOMAIN, SERVICE_SET_ASSUMED_STATE, set_assumed_state, schema=SCHEMA)
+```
+
+In `coordinator.py` unter `SAVE_DELAY` die Konstante und nach `set_assumed` die Methode ergänzen:
+
+```python
+# Seconds a state correction waits for a running power, LDR or REGION sequence.
+ASSUMED_STATE_TIMEOUT = 30
+```
+
+```python
+    async def async_set_assumed(self, **changes: Any) -> None:
+        """Overwrite parts of the assumed state once no sequence is running.
+
+        A power, LDR or REGION sequence sets the state it planned when it ends.
+        Waiting for the sequence lock applies the correction after that, so the
+        correction wins.
+        """
+        try:
+            async with asyncio.timeout(ASSUMED_STATE_TIMEOUT):
+                async with self._sequence_lock:
+                    self.set_assumed(**changes)
+        except TimeoutError as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="device_busy",
+                translation_placeholders={"name": self.name},
+            ) from err
 ```
 
 **Step 4: `services.yaml`**
@@ -4930,7 +5076,8 @@ set_assumed_state:
       required: true
       selector:
         device:
-          integration: clt_wortuhr
+          filter:
+            - integration: clt_wortuhr
     power:
       selector:
         boolean:
@@ -4940,6 +5087,7 @@ set_assumed_state:
           translation_key: color
           options: [red, green, dark_blue, pink, white, light_blue, yellow, rainbow]
     brightness_level:
+      # 64 is the highest steps option; the handler checks the steps of the clock.
       selector:
         number:
           min: 1
@@ -4961,8 +5109,9 @@ set_assumed_state:
 ```
 
 Für die `translation_key`s `color`, `transition` und `region` in beiden Übersetzungsdateien unter der
-obersten Ebene ergänzen (Task 9 zeigt die vollständigen Dateien), dazu unter `exceptions` die Meldung
-für eine Helligkeitsstufe über den Stufen der Uhr:
+obersten Ebene ergänzen (Task 9 zeigt die vollständigen Dateien), dazu unter `exceptions` die Meldungen
+für eine beschäftigte Uhr, eine nicht geladene Uhr und eine Helligkeitsstufe über den Stufen der Uhr. Die
+Beschreibung des Service sagt, dass die Werte unverändert übernommen werden:
 
 ```json
 "selector": {
@@ -4985,11 +5134,19 @@ für eine Helligkeitsstufe über den Stufen der Uhr:
 ```
 
 ```json
+"device_busy": { "message": "{name} is busy sending commands. Try again." },
+"device_not_loaded": { "message": "{name} is not loaded." },
 "invalid_level": { "message": "Brightness level {level} is outside 1..{steps} of {name}." },
 ```
 
-(Deutsch: Rot, Grün, Dunkelblau, Pink, Weiß, Hellblau, Gelb, Regenbogen; Meldung „Helligkeitsstufe
-{level} liegt außerhalb von 1..{steps} für {name}.“ Die Regionen heißen in beiden Sprachen wie auf der
+```json
+"description": "Correct what Home Assistant believes the clock shows. The given values are taken as they are. Sends nothing to the clock.",
+```
+
+(Deutsch: Rot, Grün, Dunkelblau, Pink, Weiß, Hellblau, Gelb, Regenbogen; Meldungen „{name} sendet
+gerade Befehle. Bitte erneut versuchen.“, „{name} ist nicht geladen.“ und „Helligkeitsstufe {level} liegt
+außerhalb von 1..{steps} für {name}.“; Beschreibung „Korrigiert, was Home Assistant über die Uhr annimmt.
+Die angegebenen Werte werden unverändert übernommen. Sendet nichts an die Uhr.“ Die Regionen heißen in beiden Sprachen wie auf der
 Uhr, ihre genaue Bedeutung ist nicht bestätigt. Der Config Flow (Task 16) nutzt den Selector `region`
 ebenfalls.)
 

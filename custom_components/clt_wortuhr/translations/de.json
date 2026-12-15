@@ -104,6 +104,8 @@
   },
   "exceptions": {
     "clock_off": { "message": "{name} ist ausgeschaltet. Bitte zuerst einschalten." },
+    "device_busy": { "message": "{name} sendet gerade Befehle. Bitte erneut versuchen." },
+    "device_not_loaded": { "message": "{name} ist nicht geladen." },
     "invalid_level": { "message": "Helligkeitsstufe {level} liegt außerhalb von 1..{steps} für {name}." },
     "send_failed": { "message": "Senden an {name} fehlgeschlagen: {error}" },
     "unknown_device": { "message": "Gerät {device_id} ist keine eingerichtete CLT-Uhr." },
@@ -129,7 +131,7 @@
   "services": {
     "set_assumed_state": {
       "name": "Angenommenen Zustand setzen",
-      "description": "Korrigiert, was Home Assistant über die Uhr annimmt. Sendet nichts an die Uhr.",
+      "description": "Korrigiert, was Home Assistant über die Uhr annimmt. Die angegebenen Werte werden unverändert übernommen. Sendet nichts an die Uhr.",
       "fields": {
         "device_id": { "name": "Uhr", "description": "Die zu korrigierende Uhr." },
         "power": { "name": "An", "description": "Uhr ist an." },
