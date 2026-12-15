@@ -32,7 +32,7 @@ from .const import (
     DOMAIN,
 )
 from .protocol import REGIONS, Command
-from .state import ClockState, apply, plan_ldr, plan_level, plan_region
+from .state import ClockState, apply, plan_ldr, plan_level, plan_region, plan_toggle
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -153,6 +153,16 @@ class CltDevice:
                 translation_key="send_failed",
                 translation_placeholders={"name": self.name, "error": str(err)},
             ) from err
+
+    async def async_set_power(self, target: bool, extra: Sequence[Command] = ()) -> None:
+        """Switch the clock on or off, then send extra commands in the same job.
+
+        POWER is a toggle, so it is planned under the sequence lock: a second
+        call must see the state the first one left, or it would switch back.
+        """
+        async with self._sequence_lock:
+            commands = plan_toggle(current=self.state.power, target=target, command=Command.POWER)
+            await self.async_send([*commands, *extra])
 
     async def async_set_level(self, level: int) -> None:
         """Set an absolute brightness level.

@@ -14,13 +14,13 @@ from homeassistant.components.light import (
     LightEntityFeature,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import CltConfigEntry
-from .const import EFFECT_RAINBOW
+from .const import DOMAIN, EFFECT_RAINBOW
 from .entity import CltEntity
 from .protocol import COLOR_HS, Command, brightness_to_level, level_to_brightness, nearest_color
-from .state import plan_toggle
 
 
 async def async_setup_entry(
@@ -66,20 +66,26 @@ class CltLight(CltEntity, LightEntity):
         }
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        state = self._device.state
-        commands = plan_toggle(current=state.power, target=True, command=Command.POWER)
         effect = kwargs.get(ATTR_EFFECT)
+        if effect not in (None, EFFECT_OFF, EFFECT_RAINBOW):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="unknown_effect",
+                translation_placeholders={"effect": str(effect)},
+            )
+        extra: list[Command] = []
         if effect == EFFECT_RAINBOW:
-            commands.append(Command.RAINBOW)
+            extra.append(Command.RAINBOW)
         elif ATTR_HS_COLOR in kwargs:
-            commands.append(nearest_color(*kwargs[ATTR_HS_COLOR]))
-        elif effect == EFFECT_OFF and state.color is Command.RAINBOW:
-            commands.append(Command.WHITE)
-        await self._device.async_send(commands)
+            extra.append(nearest_color(*kwargs[ATTR_HS_COLOR]))
+        elif effect == EFFECT_OFF and self._device.state.color is Command.RAINBOW:
+            extra.append(Command.WHITE)
+        # Colors and brightness only work once the clock is on, so the power job
+        # has finished before the brightness run starts.
+        await self._device.async_set_power(True, extra)
         if ATTR_BRIGHTNESS in kwargs:
             level = brightness_to_level(kwargs[ATTR_BRIGHTNESS], self._device.steps)
             await self._device.async_set_level(level)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        state = self._device.state
-        await self._device.async_send(plan_toggle(current=state.power, target=False, command=Command.POWER))
+        await self._device.async_set_power(False)

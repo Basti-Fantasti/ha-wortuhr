@@ -265,6 +265,10 @@ sind fest. Umsetzung nach dem ui-taste-skill.
 Mit `keep_connected` ist die Entität während eines Reconnects `unavailable`, und Home Assistant
 überspringt Dienstaufrufe an sie in dieser Zeit stillschweigend.
 
+Der zweite Versuch nach einem Schreibfehler kann einen Befehl wiederholen, der die Uhr schon
+erreicht hat. Bei `POWER` schaltet die Uhr dann zweimal um. Wir nehmen das Risiko in Kauf: Der
+Fehler ist selten, und ohne Antwort der Uhr lässt er sich nicht erkennen.
+
 Tests mit `pytest` und `pytest-homeassistant-custom-component`, ausgeführt mit `uv`:
 
 - `protocol.py`: Codetabelle, Kodierung, HS auf Farbe, Helligkeit auf Stufe, Regionen.

@@ -1,5 +1,6 @@
 """Tests for the assumed-state rules and availability of CltDevice."""
 
+import asyncio
 from typing import Any
 from unittest.mock import patch
 
@@ -47,6 +48,38 @@ async def test_commands_refused_while_clock_is_off(
         await call(device)
     assert err.value.translation_key == "clock_off"
     assert fake_clients[0].calls == []
+
+
+async def test_set_power_sends_power_and_extra_commands(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(power=False)
+    await device.async_set_power(True, extra=[Command.RED])
+    assert fake_clients[0].calls == [([Command.POWER, Command.RED], None, False)]
+    assert device.state.power is True
+    assert device.state.color is Command.RED
+    await device.async_set_power(True, extra=[Command.GREEN])
+    assert fake_clients[0].calls[-1] == ([Command.GREEN], None, False)
+    await device.async_set_power(True)
+    assert len(fake_clients[0].calls) == 2
+
+
+async def test_set_power_plans_after_a_running_toggle(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    fake_clients[0].hold_after = 0
+    first = hass.async_create_task(device.async_set_power(False))
+    await wait_until_held(fake_clients[0])
+    second = hass.async_create_task(device.async_set_power(False))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    fake_clients[0].release()
+    await first
+    await second
+    assert fake_clients[0].sent == [Command.POWER]
+    assert device.state.power is False
 
 
 async def test_set_level_validates_before_pressing_ldr(
