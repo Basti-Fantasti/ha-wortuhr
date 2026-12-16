@@ -27,6 +27,7 @@
           "initial_region": "Region"
         },
         "data_description": {
+          "initial_ldr": "Press LDR on the remote to check. The clock shows A = automatic (light sensor on) or M = manual (light sensor off).",
           "initial_region": "Language setting of the clock. Press the REGION key on the remote once to see it."
         }
       }

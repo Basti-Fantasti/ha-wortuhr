@@ -27,6 +27,7 @@
           "initial_region": "Region"
         },
         "data_description": {
+          "initial_ldr": "Zum Nachsehen die LDR-Taste auf der Fernbedienung drücken. Die Uhr zeigt A = Automatik (Lichtsensor an) oder M = Manuell (Lichtsensor aus).",
           "initial_region": "Spracheinstellung der Uhr. Ein Druck auf REGION an der Fernbedienung zeigt sie an."
         }
       }

@@ -2205,6 +2205,7 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
           "initial_region": "Region"
         },
         "data_description": {
+          "initial_ldr": "Press LDR on the remote to check. The clock shows A = automatic (light sensor on) or M = manual (light sensor off).",
           "initial_region": "Language setting of the clock. Press the REGION key on the remote once to see it."
         }
       }
@@ -2356,6 +2357,7 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
           "initial_region": "Region"
         },
         "data_description": {
+          "initial_ldr": "Zum Nachsehen die LDR-Taste auf der Fernbedienung drücken. Die Uhr zeigt A = Automatik (Lichtsensor an) oder M = Manuell (Lichtsensor aus).",
           "initial_region": "Spracheinstellung der Uhr. Ein Druck auf REGION an der Fernbedienung zeigt sie an."
         }
       }
@@ -5600,6 +5602,7 @@ async def test_flow_translations(hass: HomeAssistant, language: str) -> None:
         "config.error.cannot_connect",
         "config.error.identify_incomplete",
         "config.step.identify.title",
+        "config.step.initial_state.data_description.initial_ldr",
     ):
         assert f"{prefix}.{key}" in config, f"{language}: {key} missing"
     for key in ("options.step.init.title", "options.error.invalid_steps"):

@@ -265,6 +265,7 @@ async def test_flow_translations(hass: HomeAssistant, language: str) -> None:
         "config.error.cannot_connect",
         "config.error.identify_incomplete",
         "config.step.identify.title",
+        "config.step.initial_state.data_description.initial_ldr",
     ):
         assert f"{prefix}.{key}" in config, f"{language}: {key} missing"
     for key in ("options.step.init.title", "options.error.invalid_steps"):
