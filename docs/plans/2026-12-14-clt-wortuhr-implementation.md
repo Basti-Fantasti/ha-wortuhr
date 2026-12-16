@@ -4438,7 +4438,14 @@ from unittest.mock import patch
 
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN, SERVICE_PRESS
 from homeassistant.config_entries import RELOAD_AFTER_UPDATE_DELAY
-from homeassistant.const import ATTR_ENTITY_ID, EntityCategory
+from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    STATE_UNAVAILABLE,
+    EntityCategory,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -4623,6 +4630,37 @@ async def test_raw_ldr_press_before_an_ldr_sequence(
     await device.async_set_ldr(True)
     assert fake_clients[0].calls == [([Command.LDR], None, True), ([Command.LDR, Command.LDR], None, True)]
     assert device.state.ldr is True
+
+
+@pytest.mark.parametrize("key", ["brighter", "darker"])
+async def test_brightness_buttons_unavailable_with_automatic_light_sensor(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], key: str
+) -> None:
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, key)
+    ldr = entity_id_for(hass, SWITCH_DOMAIN, "ldr")
+    assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
+    await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: ldr}, blocking=True)
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+    # The other buttons do not depend on the light sensor.
+    assert hass.states.get(entity_id_for(hass, BUTTON_DOMAIN, "time")).state != STATE_UNAVAILABLE
+    await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: ldr}, blocking=True)
+    assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
+    setup_entry.runtime_data.set_assumed(ldr=True)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+
+
+@pytest.mark.parametrize("key", ["brighter", "darker"])
+async def test_brightness_buttons_follow_clock_availability(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], key: str
+) -> None:
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, key)
+    fake_clients[0].set_connected(False)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+    fake_clients[0].set_connected(True)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
 ```
 
 **Step 2: Test laufen lassen**
@@ -4676,15 +4714,27 @@ from .protocol import Command
 
 @dataclass(frozen=True, kw_only=True)
 class CltButtonDescription(ButtonEntityDescription):
-    """Button bound to one remote key. CltEntity sets the translation key from key."""
+    """Button bound to one remote key. CltEntity sets the translation key from key.
+
+    manual_only buttons are unavailable while the light sensor sets the
+    brightness: the clock ignores their key then.
+    """
 
     command: Command
+    manual_only: bool = False
 
 
 def _main(
-    key: str, command: Command, icon: str, category: EntityCategory | None = None
+    key: str,
+    command: Command,
+    icon: str,
+    category: EntityCategory | None = None,
+    *,
+    manual_only: bool = False,
 ) -> CltButtonDescription:
-    return CltButtonDescription(key=key, command=command, icon=icon, entity_category=category)
+    return CltButtonDescription(
+        key=key, command=command, icon=icon, entity_category=category, manual_only=manual_only
+    )
 
 
 def _raw(command: Command) -> CltButtonDescription:
@@ -4705,8 +4755,8 @@ BUTTONS: tuple[CltButtonDescription, ...] = (
     _main("hour_minus", Command.HOUR_MINUS, "mdi:clock-minus-outline", EntityCategory.CONFIG),
     _main("minute_plus", Command.MINUTE_PLUS, "mdi:plus", EntityCategory.CONFIG),
     _main("minute_minus", Command.MINUTE_MINUS, "mdi:minus", EntityCategory.CONFIG),
-    _main("brighter", Command.BRIGHTER, "mdi:brightness-7"),
-    _main("darker", Command.DARKER, "mdi:brightness-5"),
+    _main("brighter", Command.BRIGHTER, "mdi:brightness-7", manual_only=True),
+    _main("darker", Command.DARKER, "mdi:brightness-5", manual_only=True),
     *(
         _raw(command)
         for command in (
@@ -4744,6 +4794,14 @@ class CltButton(CltEntity, ButtonEntity):
     def __init__(self, device: CltDevice, description: CltButtonDescription) -> None:
         super().__init__(device, description.key)
         self.entity_description = description
+
+    @property
+    def available(self) -> bool:
+        # CltEntity writes the state on every change of the assumed state, so
+        # this follows the light sensor switch.
+        if self.entity_description.manual_only and self._device.state.ldr:
+            return False
+        return super().available
 
     async def async_press(self) -> None:
         await self._device.async_press(self.entity_description.command)
@@ -6262,7 +6320,8 @@ die Karten lesen ihre Version beim Bauen aus `manifest.json`) und
 "scripts": {
   "build": "rollup -c",
   "watch": "rollup -c -w",
-  "lint": "tsc --noEmit"
+  "lint": "tsc --noEmit",
+  "test": "node --test \"test/*.test.mjs\""
 }
 ```
 
@@ -6457,6 +6516,19 @@ export class EntityCache {
   }
 }
 
+/** Buttons the integration makes unavailable while the light sensor sets the brightness. */
+export const MANUAL_ONLY_BUTTONS = ["brighter", "darker"] as const;
+
+/** Entities whose state the remote card shows, for hassChanged. */
+export function remoteEntities(ents: ClockEntities): Array<string | undefined> {
+  return [ents.light, ents.transition, ents.region, ents.ldr, ...MANUAL_ONLY_BUTTONS.map((key) => ents.buttons[key])];
+}
+
+/** True when the key of a button entity cannot be pressed: the entity is missing or unavailable. */
+export function buttonDisabled(hass: HomeAssistant, entityId: string | undefined): boolean {
+  return !entityId || hass.states[entityId]?.state === "unavailable";
+}
+
 /** True when a hass update matters to a card that shows the given entities. */
 export function hassChanged(
   old: HomeAssistant | undefined,
@@ -6644,6 +6716,7 @@ export function t(hass: HomeAssistant | undefined, key: string): string {
 **Files:**
 - Create: `frontend/src/remote-card.ts`
 - Create: `frontend/src/index.ts`
+- Create: `frontend/test/model.test.mjs`
 
 **Step 1: `src/remote-card.ts`**
 
@@ -6660,12 +6733,14 @@ import {
   TRANSITIONS,
   type ClockEntities,
   accentOf,
+  buttonDisabled,
   colorOf,
   deviceName,
   firstClockDevice,
   hassChanged,
   isAvailable,
   regionLabel,
+  remoteEntities,
   t,
   transitionLabel,
 } from "./model";
@@ -6680,8 +6755,8 @@ interface KeyOptions {
   label?: string;
   /** Toggle state: sets the active look and aria-pressed. */
   pressed?: boolean;
-  /** The entity behind the key does not exist. */
-  missing?: boolean;
+  /** The entity behind the key does not exist or is unavailable. */
+  disabled?: boolean;
   extraClass?: string;
   run: () => void;
 }
@@ -6749,13 +6824,7 @@ export class CltWortuhrRemoteCard extends LitElement {
   protected shouldUpdate(changed: PropertyValues): boolean {
     if (!changed.has("hass") || changed.size > 1) return true;
     if (!this.hass) return true;
-    const ents = this._entities();
-    return hassChanged(changed.get("hass") as HomeAssistant | undefined, this.hass, [
-      ents.light,
-      ents.transition,
-      ents.region,
-      ents.ldr,
-    ]);
+    return hassChanged(changed.get("hass") as HomeAssistant | undefined, this.hass, remoteEntities(this._entities()));
   }
 
   /** The value binding runs before the options exist on first render; set it again afterwards. */
@@ -6797,7 +6866,7 @@ export class CltWortuhrRemoteCard extends LitElement {
     if (entityId) this._run(key, "button", "press", { entity_id: entityId });
   }
 
-  /** One key. Busy keys stay focusable (aria-disabled), missing entities disable the key. */
+  /** One key. Busy keys stay focusable (aria-disabled), missing or unavailable entities disable the key. */
   private _key(id: string, o: KeyOptions) {
     const busy = this._busy.has(id);
     const classes = [
@@ -6809,7 +6878,7 @@ export class CltWortuhrRemoteCard extends LitElement {
     ].join(" ");
     return html`<button
       class=${classes}
-      ?disabled=${!!o.missing}
+      ?disabled=${!!o.disabled}
       aria-disabled=${busy ? "true" : "false"}
       aria-label=${o.text === undefined && o.label ? o.label : nothing}
       aria-pressed=${o.pressed === undefined ? nothing : o.pressed ? "true" : "false"}
@@ -6820,9 +6889,13 @@ export class CltWortuhrRemoteCard extends LitElement {
     </button>`;
   }
 
-  /** Key that presses one button entity of the clock. */
-  private _button(ents: ClockEntities, key: string, o: Omit<KeyOptions, "run" | "missing">) {
-    return this._key(key, { ...o, missing: !ents.buttons[key], run: () => this._press(key) });
+  /** Key that presses one button entity of the clock, disabled while the entity is unavailable. */
+  private _button(ents: ClockEntities, key: string, o: Omit<KeyOptions, "run" | "disabled">) {
+    return this._key(key, {
+      ...o,
+      disabled: buttonDisabled(this.hass!, ents.buttons[key]),
+      run: () => this._press(key),
+    });
   }
 
   private _empty(text: string) {
@@ -6940,7 +7013,7 @@ export class CltWortuhrRemoteCard extends LitElement {
                 this._key(`transition_${option}`, {
                   text: transitionLabel(option),
                   pressed: transition === option,
-                  missing: !ents.transition,
+                  disabled: !ents.transition,
                   run: () =>
                     ents.transition &&
                     this._run(`transition_${option}`, "select", "select_option", {
@@ -6969,7 +7042,7 @@ export class CltWortuhrRemoteCard extends LitElement {
                   text: "LDR",
                   label: t(hass, "ldr"),
                   pressed: ldrOn,
-                  missing: !ents.ldr,
+                  disabled: !ents.ldr,
                   run: () => ents.ldr && this._run("ldr", "switch", "toggle", { entity_id: ents.ldr }),
                 })}
                 ${this._button(ents, "mode", { text: t(hass, "mode"), label: t(hass, "mode_hint") })}
@@ -7418,15 +7491,62 @@ registerCard({
 console.info(`%c CLT-WORTUHR-CARDS %c ${CARD_VERSION} `, "background:#3949ab;color:#fff", "");
 ```
 
-**Step 3: Bauen und prüfen**
+**Step 3: `test/model.test.mjs`**
 
-Run (in `frontend/`): `npm run lint; npm run build`
+Prüft die Hilfsfunktionen aus `model.ts`, die die Karte für Heller/Dunkler nutzt. Node entfernt die Typen
+beim Import selbst, `npm test` braucht deshalb keinen Build:
+
+```js
+// Unit tests for the pure helpers in src/model.ts. Run with `npm test` (Node strips the types).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+// Rollup replaces this constant when it builds the bundle.
+globalThis.__CARD_VERSION__ = "test";
+const { buttonDisabled, hassChanged, remoteEntities } = await import("../src/model.ts");
+
+const ents = {
+  light: "light.clock",
+  ldr: "switch.ldr",
+  buttons: { brighter: "button.brighter", darker: "button.darker", time: "button.time" },
+};
+
+function hass(states) {
+  return { states, entities: {}, devices: {}, language: "en" };
+}
+
+test("a button key is disabled without an entity or while the entity is unavailable", () => {
+  const h = hass({
+    "button.brighter": { entity_id: "button.brighter", state: "unavailable", attributes: {} },
+    "button.darker": { entity_id: "button.darker", state: "unknown", attributes: {} },
+  });
+  assert.equal(buttonDisabled(h, undefined), true);
+  assert.equal(buttonDisabled(h, "button.brighter"), true);
+  assert.equal(buttonDisabled(h, "button.darker"), false);
+});
+
+test("the remote card watches the brighter and darker buttons", () => {
+  const ids = remoteEntities(ents);
+  assert.ok(ids.includes("button.brighter"));
+  assert.ok(ids.includes("button.darker"));
+  assert.ok(ids.includes("light.clock"));
+  assert.ok(ids.includes("switch.ldr"));
+  const before = hass({ "button.darker": { entity_id: "button.darker", state: "unknown", attributes: {} } });
+  const after = hass({ "button.darker": { entity_id: "button.darker", state: "unavailable", attributes: {} } });
+  assert.equal(hassChanged(before, after, ids), true);
+  assert.equal(hassChanged(before, { ...before }, ids), false);
+});
+```
+
+**Step 4: Bauen und prüfen**
+
+Run (in `frontend/`): `npm run lint; npm test; npm run build`
 Expected: keine TS-Fehler, Datei `custom_components/clt_wortuhr/www/clt-wortuhr-cards.js` entsteht.
 
-**Step 4: Commit**
+**Step 5: Commit**
 
 ```bash
-git add frontend/package.json frontend/package-lock.json frontend/tsconfig.json frontend/rollup.config.mjs frontend/src custom_components/clt_wortuhr/www
+git add frontend/package.json frontend/package-lock.json frontend/tsconfig.json frontend/rollup.config.mjs frontend/src frontend/test custom_components/clt_wortuhr/www
 git commit -m "Add remote control card"
 ```
 
@@ -8472,6 +8592,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run lint
+      - run: npm test
       - run: npm run build
       - name: Bundle is up to date
         run: git diff --exit-code -- ../custom_components/clt_wortuhr/www/

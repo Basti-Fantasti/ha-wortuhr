@@ -7,7 +7,14 @@ from unittest.mock import patch
 
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN, SERVICE_PRESS
 from homeassistant.config_entries import RELOAD_AFTER_UPDATE_DELAY
-from homeassistant.const import ATTR_ENTITY_ID, EntityCategory
+from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    STATE_UNAVAILABLE,
+    EntityCategory,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -192,3 +199,34 @@ async def test_raw_ldr_press_before_an_ldr_sequence(
     await device.async_set_ldr(True)
     assert fake_clients[0].calls == [([Command.LDR], None, True), ([Command.LDR, Command.LDR], None, True)]
     assert device.state.ldr is True
+
+
+@pytest.mark.parametrize("key", ["brighter", "darker"])
+async def test_brightness_buttons_unavailable_with_automatic_light_sensor(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], key: str
+) -> None:
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, key)
+    ldr = entity_id_for(hass, SWITCH_DOMAIN, "ldr")
+    assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
+    await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: ldr}, blocking=True)
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+    # The other buttons do not depend on the light sensor.
+    assert hass.states.get(entity_id_for(hass, BUTTON_DOMAIN, "time")).state != STATE_UNAVAILABLE
+    await hass.services.async_call(SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: ldr}, blocking=True)
+    assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
+    setup_entry.runtime_data.set_assumed(ldr=True)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+
+
+@pytest.mark.parametrize("key", ["brighter", "darker"])
+async def test_brightness_buttons_follow_clock_availability(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], key: str
+) -> None:
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, key)
+    fake_clients[0].set_connected(False)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+    fake_clients[0].set_connected(True)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state != STATE_UNAVAILABLE

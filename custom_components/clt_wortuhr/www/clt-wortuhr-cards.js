@@ -35,9 +35,9 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
  * @license
  * Copyright 2020 Google LLC
  * SPDX-License-Identifier: BSD-3-Clause
- */})(t),e}}),mt="clt_wortuhr",_t=[{key:"red",css:"#e53935",hs:[0,100]},{key:"green",css:"#43a047",hs:[120,100]},{key:"dark_blue",css:"#3949ab",hs:[240,100]},{key:"pink",css:"#d81b60",hs:[320,100]},{key:"white",css:"#f5f5f5",hs:[0,0]},{key:"light_blue",css:"#29b6f6",hs:[200,100]},{key:"yellow",css:"#fdd835",hs:[60,100]},{key:"rainbow",css:"conic-gradient(#e53935, #fdd835, #43a047, #29b6f6, #3949ab, #d81b60, #e53935)"}],gt=["normal","fade","matrix","slide"];function ft(t){return t[0].toUpperCase()+t.slice(1)}const bt=["de","de_sw","de_ba","de_sa","ch","ch_x","en","fr","it","nl","es"];function vt(t){return t.toUpperCase().replace("_"," ")}class yt{constructor(){this._result={buttons:{}}}get(t,e){return t.entities===this._entities&&e===this._deviceId||(this._entities=t.entities,this._deviceId=e,this._result=function(t,e){const s={buttons:{}};if(!e)return s;for(const i of Object.values(t.entities)){if(i.platform!==mt||i.device_id!==e)continue;const t=i.entity_id.split(".")[0],r=i.translation_key??"";"light"===t?s.light=i.entity_id:"select"===t&&"transition"===r?s.transition=i.entity_id:"select"===t&&"region"===r?s.region=i.entity_id:"switch"===t&&"ldr"===r?s.ldr=i.entity_id:"button"===t&&r&&(s.buttons[r]=i.entity_id)}return s}(t,e)),this._result}}function $t(t,e,s){return!t||!e||(t.entities!==e.entities||t.devices!==e.devices||t.language!==e.language||t.themes!==e.themes||s.some(s=>void 0!==s&&t.states[s]!==e.states[s]))}function wt(t){return Object.values(t.entities??{}).find(t=>t.platform===mt&&t.device_id)?.device_id??void 0}function xt(t,e){const s=e?t.devices[e]:void 0;return s?.name_by_user||s?.name||"CLT Wortuhr"}function kt(t){const e=t?.attributes.clock_color;return _t.find(t=>t.key===e)}function At(t){if(t?.hs&&0!==t.hs[1])return`hsl(${t.hs[0]} ${Math.round(.7*t.hs[1])}% 55%)`}function Et(t){return!!t&&"unavailable"!==t.state}class St{async text(t,e){return t?.loadBackendTranslation&&!this._loaded&&(this._loaded=t.loadBackendTranslation("exceptions",mt).catch(()=>{})),function(t,e,s){const i=e??{};if(i.translation_key){const e=`component.${i.translation_domain??mt}.exceptions.${i.translation_key}.message`;for(const r of[t?.localize,s]){const t=r?.(e,i.translation_placeholders);if(t)return t}}return i.message||Tt(t,"error_unknown")}(t,e,await this._loaded)}}const Ct={de:{choose_device:"Im Karteneditor eine Uhr wählen.",no_entities:"Keine Entitäten zu dieser Uhr gefunden. Im Karteneditor eine andere Uhr wählen.",unavailable:"Nicht erreichbar",assumed:"angenommen",assumed_state:"angenommener Zustand",assumed_hint:"Die Uhr meldet keinen Zustand. Abweichungen über das Menü abgleichen.",sync:"Zustand abgleichen",sync_hint:"Korrigiert nur, was Home Assistant annimmt. Es wird nichts gesendet.",save:"Übernehmen",on:"An",power:"Ein/Aus",brighter:"Heller",darker:"Dunkler",ldr:"Lichtsensor (automatisch)",seconds:"Sekunden",seconds_hint:"Zeigt kurz die Sekunden",color:"Farbe",transition:"Übergang",level:"Helligkeitsstufe",region:"Region",mode:"Mode",mode_hint:"Öffnet das Einstellungsmenü der Uhr, Zeit schließt es",time:"Zeit",hour:"Std",minute:"Min",device:"Uhr",name:"Name (optional)",name_helper:"Leer lassen, um den Gerätenamen zu zeigen.",show_time:"Tasten zum Stellen der Uhrzeit zeigen",unchanged:"unverändert",off:"Aus",open_remote:"Fernbedienung öffnen",close:"Schließen",error_unknown:"Befehl fehlgeschlagen.",color_red:"Rot",color_green:"Grün",color_dark_blue:"Dunkelblau",color_pink:"Pink",color_white:"Weiß",color_light_blue:"Hellblau",color_yellow:"Gelb",color_rainbow:"Regenbogen"},en:{choose_device:"Choose a clock in the card editor.",no_entities:"No entities found for this clock. Choose another clock in the card editor.",unavailable:"Unavailable",assumed:"assumed",assumed_state:"assumed state",assumed_hint:"The clock reports no state. Correct differences from the menu.",sync:"Correct state",sync_hint:"Only corrects what Home Assistant assumes. Nothing is sent.",save:"Apply",on:"On",power:"Power",brighter:"Brighter",darker:"Darker",ldr:"Light sensor (automatic)",seconds:"Seconds",seconds_hint:"Shows the seconds briefly",color:"Color",transition:"Transition",level:"Brightness level",region:"Region",mode:"Mode",mode_hint:"Opens the clock's settings menu, Time closes it",time:"Time",hour:"Hr",minute:"Min",device:"Clock",name:"Name (optional)",name_helper:"Leave empty to show the device name.",show_time:"Show time setting keys",unchanged:"unchanged",off:"Off",open_remote:"Open remote",close:"Close",error_unknown:"Command failed.",color_red:"Red",color_green:"Green",color_dark_blue:"Dark blue",color_pink:"Pink",color_white:"White",color_light_blue:"Light blue",color_yellow:"Yellow",color_rainbow:"Rainbow"}};function Tt(t,e){const s=t?.language?.startsWith("de")?"de":"en";return Ct[s][e]??e}class Ut extends nt{constructor(){super(...arguments),this._syncOpen=!1,this._busy=new Set,this._errorTexts=new St,this._lookup=new yt}static getConfigElement(){return document.createElement("clt-wortuhr-card-editor")}static getStubConfig(t){const e=wt(t);return e?{device_id:e,show_time:!0}:{show_time:!0}}setConfig(t){if(!t||"object"!=typeof t)throw new Error("Invalid configuration");if(void 0!==t.device_id&&"string"!=typeof t.device_id)throw new Error("device_id must be a string");if(void 0!==t.name&&"string"!=typeof t.name)throw new Error("name must be a string");if(void 0!==t.show_time&&"boolean"!=typeof t.show_time)throw new Error("show_time must be true or false");this._config={show_time:!0,...t}}getCardSize(){return 8}getGridOptions(){return{columns:12,min_columns:6,rows:"auto"}}disconnectedCallback(){window.clearTimeout(this._errorTimer),this._error=void 0,super.disconnectedCallback()}_entities(){return this._lookup.get(this.hass,this._config?.device_id)}shouldUpdate(t){if(!t.has("hass")||t.size>1)return!0;if(!this.hass)return!0;const e=this._entities();return $t(t.get("hass"),this.hass,[e.light,e.transition,e.region,e.ldr])}updated(){const t=this.renderRoot.querySelector("select.region"),e=this.hass?this._entities().region:void 0;if(!t||!e||this._busy.has("region"))return;const s=this.hass?.states[e]?.state??"";t.value===s||""!==s&&![...t.options].some(t=>t.value===s)||(t.value=s)}async _run(t,e,s,i){if(!this.hass||this._busy.has(t))return!1;this._busy=new Set(this._busy).add(t);try{return await this.hass.callService(e,s,i,void 0,!1),!0}catch(t){return await this._showError(t),!1}finally{const e=new Set(this._busy);e.delete(t),this._busy=e}}async _showError(t){this._error=await this._errorTexts.text(this.hass,t),window.clearTimeout(this._errorTimer),this._errorTimer=window.setTimeout(()=>this._error=void 0,6e3)}_press(t){const e=this._entities().buttons[t];e&&this._run(t,"button","press",{entity_id:e})}_key(t,e){const s=this._busy.has(t),i=["key",void 0!==e.text?"text":"",e.pressed?"active":"",s?"busy":"",e.extraClass??""].join(" ");return I`<button
+ */})(t),e}}),mt="clt_wortuhr",_t=[{key:"red",css:"#e53935",hs:[0,100]},{key:"green",css:"#43a047",hs:[120,100]},{key:"dark_blue",css:"#3949ab",hs:[240,100]},{key:"pink",css:"#d81b60",hs:[320,100]},{key:"white",css:"#f5f5f5",hs:[0,0]},{key:"light_blue",css:"#29b6f6",hs:[200,100]},{key:"yellow",css:"#fdd835",hs:[60,100]},{key:"rainbow",css:"conic-gradient(#e53935, #fdd835, #43a047, #29b6f6, #3949ab, #d81b60, #e53935)"}],gt=["normal","fade","matrix","slide"];function ft(t){return t[0].toUpperCase()+t.slice(1)}const bt=["de","de_sw","de_ba","de_sa","ch","ch_x","en","fr","it","nl","es"];function vt(t){return t.toUpperCase().replace("_"," ")}class yt{constructor(){this._result={buttons:{}}}get(t,e){return t.entities===this._entities&&e===this._deviceId||(this._entities=t.entities,this._deviceId=e,this._result=function(t,e){const s={buttons:{}};if(!e)return s;for(const i of Object.values(t.entities)){if(i.platform!==mt||i.device_id!==e)continue;const t=i.entity_id.split(".")[0],r=i.translation_key??"";"light"===t?s.light=i.entity_id:"select"===t&&"transition"===r?s.transition=i.entity_id:"select"===t&&"region"===r?s.region=i.entity_id:"switch"===t&&"ldr"===r?s.ldr=i.entity_id:"button"===t&&r&&(s.buttons[r]=i.entity_id)}return s}(t,e)),this._result}}const $t=["brighter","darker"];function wt(t,e,s){return!t||!e||(t.entities!==e.entities||t.devices!==e.devices||t.language!==e.language||t.themes!==e.themes||s.some(s=>void 0!==s&&t.states[s]!==e.states[s]))}function xt(t){return Object.values(t.entities??{}).find(t=>t.platform===mt&&t.device_id)?.device_id??void 0}function kt(t,e){const s=e?t.devices[e]:void 0;return s?.name_by_user||s?.name||"CLT Wortuhr"}function At(t){const e=t?.attributes.clock_color;return _t.find(t=>t.key===e)}function Et(t){if(t?.hs&&0!==t.hs[1])return`hsl(${t.hs[0]} ${Math.round(.7*t.hs[1])}% 55%)`}function St(t){return!!t&&"unavailable"!==t.state}class Ct{async text(t,e){return t?.loadBackendTranslation&&!this._loaded&&(this._loaded=t.loadBackendTranslation("exceptions",mt).catch(()=>{})),function(t,e,s){const i=e??{};if(i.translation_key){const e=`component.${i.translation_domain??mt}.exceptions.${i.translation_key}.message`;for(const r of[t?.localize,s]){const t=r?.(e,i.translation_placeholders);if(t)return t}}return i.message||Ut(t,"error_unknown")}(t,e,await this._loaded)}}const Tt={de:{choose_device:"Im Karteneditor eine Uhr wählen.",no_entities:"Keine Entitäten zu dieser Uhr gefunden. Im Karteneditor eine andere Uhr wählen.",unavailable:"Nicht erreichbar",assumed:"angenommen",assumed_state:"angenommener Zustand",assumed_hint:"Die Uhr meldet keinen Zustand. Abweichungen über das Menü abgleichen.",sync:"Zustand abgleichen",sync_hint:"Korrigiert nur, was Home Assistant annimmt. Es wird nichts gesendet.",save:"Übernehmen",on:"An",power:"Ein/Aus",brighter:"Heller",darker:"Dunkler",ldr:"Lichtsensor (automatisch)",seconds:"Sekunden",seconds_hint:"Zeigt kurz die Sekunden",color:"Farbe",transition:"Übergang",level:"Helligkeitsstufe",region:"Region",mode:"Mode",mode_hint:"Öffnet das Einstellungsmenü der Uhr, Zeit schließt es",time:"Zeit",hour:"Std",minute:"Min",device:"Uhr",name:"Name (optional)",name_helper:"Leer lassen, um den Gerätenamen zu zeigen.",show_time:"Tasten zum Stellen der Uhrzeit zeigen",unchanged:"unverändert",off:"Aus",open_remote:"Fernbedienung öffnen",close:"Schließen",error_unknown:"Befehl fehlgeschlagen.",color_red:"Rot",color_green:"Grün",color_dark_blue:"Dunkelblau",color_pink:"Pink",color_white:"Weiß",color_light_blue:"Hellblau",color_yellow:"Gelb",color_rainbow:"Regenbogen"},en:{choose_device:"Choose a clock in the card editor.",no_entities:"No entities found for this clock. Choose another clock in the card editor.",unavailable:"Unavailable",assumed:"assumed",assumed_state:"assumed state",assumed_hint:"The clock reports no state. Correct differences from the menu.",sync:"Correct state",sync_hint:"Only corrects what Home Assistant assumes. Nothing is sent.",save:"Apply",on:"On",power:"Power",brighter:"Brighter",darker:"Darker",ldr:"Light sensor (automatic)",seconds:"Seconds",seconds_hint:"Shows the seconds briefly",color:"Color",transition:"Transition",level:"Brightness level",region:"Region",mode:"Mode",mode_hint:"Opens the clock's settings menu, Time closes it",time:"Time",hour:"Hr",minute:"Min",device:"Clock",name:"Name (optional)",name_helper:"Leave empty to show the device name.",show_time:"Show time setting keys",unchanged:"unchanged",off:"Off",open_remote:"Open remote",close:"Close",error_unknown:"Command failed.",color_red:"Red",color_green:"Green",color_dark_blue:"Dark blue",color_pink:"Pink",color_white:"White",color_light_blue:"Light blue",color_yellow:"Yellow",color_rainbow:"Rainbow"}};function Ut(t,e){const s=t?.language?.startsWith("de")?"de":"en";return Tt[s][e]??e}class Ot extends nt{constructor(){super(...arguments),this._syncOpen=!1,this._busy=new Set,this._errorTexts=new Ct,this._lookup=new yt}static getConfigElement(){return document.createElement("clt-wortuhr-card-editor")}static getStubConfig(t){const e=xt(t);return e?{device_id:e,show_time:!0}:{show_time:!0}}setConfig(t){if(!t||"object"!=typeof t)throw new Error("Invalid configuration");if(void 0!==t.device_id&&"string"!=typeof t.device_id)throw new Error("device_id must be a string");if(void 0!==t.name&&"string"!=typeof t.name)throw new Error("name must be a string");if(void 0!==t.show_time&&"boolean"!=typeof t.show_time)throw new Error("show_time must be true or false");this._config={show_time:!0,...t}}getCardSize(){return 8}getGridOptions(){return{columns:12,min_columns:6,rows:"auto"}}disconnectedCallback(){window.clearTimeout(this._errorTimer),this._error=void 0,super.disconnectedCallback()}_entities(){return this._lookup.get(this.hass,this._config?.device_id)}shouldUpdate(t){return!t.has("hass")||t.size>1||(!this.hass||wt(t.get("hass"),this.hass,[(e=this._entities()).light,e.transition,e.region,e.ldr,...$t.map(t=>e.buttons[t])]));var e}updated(){const t=this.renderRoot.querySelector("select.region"),e=this.hass?this._entities().region:void 0;if(!t||!e||this._busy.has("region"))return;const s=this.hass?.states[e]?.state??"";t.value===s||""!==s&&![...t.options].some(t=>t.value===s)||(t.value=s)}async _run(t,e,s,i){if(!this.hass||this._busy.has(t))return!1;this._busy=new Set(this._busy).add(t);try{return await this.hass.callService(e,s,i,void 0,!1),!0}catch(t){return await this._showError(t),!1}finally{const e=new Set(this._busy);e.delete(t),this._busy=e}}async _showError(t){this._error=await this._errorTexts.text(this.hass,t),window.clearTimeout(this._errorTimer),this._errorTimer=window.setTimeout(()=>this._error=void 0,6e3)}_press(t){const e=this._entities().buttons[t];e&&this._run(t,"button","press",{entity_id:e})}_key(t,e){const s=this._busy.has(t),i=["key",void 0!==e.text?"text":"",e.pressed?"active":"",s?"busy":"",e.extraClass??""].join(" ");return I`<button
       class=${i}
-      ?disabled=${!!e.missing}
+      ?disabled=${!!e.disabled}
       aria-disabled=${s?"true":"false"}
       aria-label=${void 0===e.text&&e.label?e.label:q}
       aria-pressed=${void 0===e.pressed?q:e.pressed?"true":"false"}
@@ -45,49 +45,49 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
       @click=${e.run}
     >
       ${e.icon?I`<ha-icon icon=${e.icon}></ha-icon>`:e.text}
-    </button>`}_button(t,e,s){return this._key(e,{...s,missing:!t.buttons[e],run:()=>this._press(e)})}_empty(t){return I`<ha-card>
+    </button>`}_button(t,e,s){return this._key(e,{...s,disabled:(i=this.hass,r=t.buttons[e],!r||"unavailable"===i.states[r]?.state),run:()=>this._press(e)});var i,r}_empty(t){return I`<ha-card>
       <div class="empty">
         <span class="empty-icon"><ha-icon icon="mdi:clock-digital"></ha-icon></span>
         <span>${t}</span>
       </div>
-    </ha-card>`}render(){if(!this.hass||!this._config)return q;if(!this._config.device_id)return this._empty(Tt(this.hass,"choose_device"));const t=this._entities(),e=t.light;if(!e)return this._empty(Tt(this.hass,"no_entities"));const s=this.hass,i=s.states[e],r=Et(i),o="on"===i?.state,n=!!i?.attributes.assumed_state,a=kt(i),c=At(a),l=t.transition?s.states[t.transition]?.state:void 0,d=!!t.ldr&&"on"===s.states[t.ldr]?.state,h=t.region?s.states[t.region]?.state:void 0,u=i?.attributes.brightness_level??null,p=i?.attributes.brightness_steps??10,m=this._config.name||xt(s,this._config.device_id),_=this._busy.has("region");return I`
+    </ha-card>`}render(){if(!this.hass||!this._config)return q;if(!this._config.device_id)return this._empty(Ut(this.hass,"choose_device"));const t=this._entities(),e=t.light;if(!e)return this._empty(Ut(this.hass,"no_entities"));const s=this.hass,i=s.states[e],r=St(i),o="on"===i?.state,n=!!i?.attributes.assumed_state,a=At(i),c=Et(a),l=t.transition?s.states[t.transition]?.state:void 0,d=!!t.ldr&&"on"===s.states[t.ldr]?.state,h=t.region?s.states[t.region]?.state:void 0,u=i?.attributes.brightness_level??null,p=i?.attributes.brightness_steps??10,m=this._config.name||kt(s,this._config.device_id),_=this._busy.has("region");return I`
       <ha-card>
         <div class="card" style=${c?`--clt-accent:${c}`:""}>
           <div class="header">
             <span class="dot ${r?"ok":""}"></span>
             <span class="name">${m}</span>
-            ${r&&n?I`<span class="assumed" title=${Tt(s,"assumed_hint")} aria-describedby="assumed-hint"
-                    >${Tt(s,"assumed")}</span
-                  ><span id="assumed-hint" class="sr-only">${Tt(s,"assumed_hint")}</span>`:q}
+            ${r&&n?I`<span class="assumed" title=${Ut(s,"assumed_hint")} aria-describedby="assumed-hint"
+                    >${Ut(s,"assumed")}</span
+                  ><span id="assumed-hint" class="sr-only">${Ut(s,"assumed_hint")}</span>`:q}
             <button
               class="icon-btn"
-              title=${Tt(s,"sync")}
-              aria-label=${Tt(s,"sync")}
+              title=${Ut(s,"sync")}
+              aria-label=${Ut(s,"sync")}
               aria-expanded=${this._syncOpen?"true":"false"}
               @click=${()=>this._syncOpen=!this._syncOpen}
             >
               <ha-icon icon="mdi:dots-vertical"></ha-icon>
             </button>
           </div>
-          ${r?q:I`<p class="line status"><ha-icon icon="mdi:bluetooth-off"></ha-icon>${Tt(s,"unavailable")}</p>`}
+          ${r?q:I`<p class="line status"><ha-icon icon="mdi:bluetooth-off"></ha-icon>${Ut(s,"unavailable")}</p>`}
           ${this._syncOpen?this._renderSync(o,a?.key,u,l,d,h,p):q}
           <div class="body ${r?"":"disabled"}" ?inert=${!r}>
             <div class="row four">
-              ${this._config.show_time?this._button(t,"time",{icon:"mdi:clock-outline",label:Tt(s,"time")}):I`<span></span>`}
+              ${this._config.show_time?this._button(t,"time",{icon:"mdi:clock-outline",label:Ut(s,"time")}):I`<span></span>`}
               <select
                 class="key text region ${_?"busy":""}"
                 ?disabled=${!t.region}
                 aria-disabled=${_?"true":"false"}
-                title=${Tt(s,"region")}
-                aria-label=${Tt(s,"region")}
+                title=${Ut(s,"region")}
+                aria-label=${Ut(s,"region")}
                 .value=${_?W:pt(h??"")}
                 @change=${e=>t.region&&this._run("region","select","select_option",{entity_id:t.region,option:e.target.value})}
               >
                 <option value="" hidden ?selected=${!h}></option>
                 ${bt.map(t=>I`<option value=${t} ?selected=${t===h}>${vt(t)}</option>`)}
               </select>
-              ${this._button(t,"seconds",{text:Tt(s,"seconds"),label:Tt(s,"seconds_hint")})}
-              ${this._key("power",{icon:"mdi:power",label:Tt(s,"power"),pressed:o,extraClass:"power",run:()=>this._run("power","light",o?"turn_off":"turn_on",{entity_id:e})})}
+              ${this._button(t,"seconds",{text:Ut(s,"seconds"),label:Ut(s,"seconds_hint")})}
+              ${this._key("power",{icon:"mdi:power",label:Ut(s,"power"),pressed:o,extraClass:"power",run:()=>this._run("power","light",o?"turn_off":"turn_on",{entity_id:e})})}
             </div>
 
             <div class="panel colors">
@@ -95,38 +95,38 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
                   class="swatch ${o?"selected":""} ${r?"busy":""}"
                   style="background:${t.css}"
                   aria-disabled=${r?"true":"false"}
-                  aria-label=${Tt(s,i)}
+                  aria-label=${Ut(s,i)}
                   aria-pressed=${o?"true":"false"}
-                  title=${Tt(s,i)}
+                  title=${Ut(s,i)}
                   @click=${()=>this._run(i,"light","turn_on",t.hs?{entity_id:e,hs_color:t.hs}:{entity_id:e,effect:"rainbow"})}
                 ></button>`})}
             </div>
 
             <div class="panel row four">
-              ${gt.map(e=>this._key(`transition_${e}`,{text:ft(e),pressed:l===e,missing:!t.transition,run:()=>t.transition&&this._run(`transition_${e}`,"select","select_option",{entity_id:t.transition,option:e})}))}
+              ${gt.map(e=>this._key(`transition_${e}`,{text:ft(e),pressed:l===e,disabled:!t.transition,run:()=>t.transition&&this._run(`transition_${e}`,"select","select_option",{entity_id:t.transition,option:e})}))}
             </div>
 
             <div class="row bottom ${this._config.show_time?"":"no-time"}">
               ${this._config.show_time?I`<div class="panel grid2">
-                    ${this._button(t,"hour_plus",{text:`${Tt(s,"hour")} +`})}
-                    ${this._button(t,"minute_plus",{text:`${Tt(s,"minute")} +`})}
-                    ${this._button(t,"hour_minus",{text:`${Tt(s,"hour")} −`})}
-                    ${this._button(t,"minute_minus",{text:`${Tt(s,"minute")} −`})}
+                    ${this._button(t,"hour_plus",{text:`${Ut(s,"hour")} +`})}
+                    ${this._button(t,"minute_plus",{text:`${Ut(s,"minute")} +`})}
+                    ${this._button(t,"hour_minus",{text:`${Ut(s,"hour")} −`})}
+                    ${this._button(t,"minute_minus",{text:`${Ut(s,"minute")} −`})}
                   </div>`:q}
               <div class="panel stack">
-                ${this._button(t,"brighter",{icon:"mdi:brightness-7",label:Tt(s,"brighter")})}
-                ${this._button(t,"darker",{icon:"mdi:brightness-5",label:Tt(s,"darker")})}
+                ${this._button(t,"brighter",{icon:"mdi:brightness-7",label:Ut(s,"brighter")})}
+                ${this._button(t,"darker",{icon:"mdi:brightness-5",label:Ut(s,"darker")})}
               </div>
               <div class="panel stack">
-                ${this._key("ldr",{text:"LDR",label:Tt(s,"ldr"),pressed:d,missing:!t.ldr,run:()=>t.ldr&&this._run("ldr","switch","toggle",{entity_id:t.ldr})})}
-                ${this._button(t,"mode",{text:Tt(s,"mode"),label:Tt(s,"mode_hint")})}
+                ${this._key("ldr",{text:"LDR",label:Ut(s,"ldr"),pressed:d,disabled:!t.ldr,run:()=>t.ldr&&this._run("ldr","switch","toggle",{entity_id:t.ldr})})}
+                ${this._button(t,"mode",{text:Ut(s,"mode"),label:Ut(s,"mode_hint")})}
               </div>
             </div>
 
             <div
               class="level"
               role="meter"
-              aria-label=${Tt(s,"level")}
+              aria-label=${Ut(s,"level")}
               aria-valuemin="0"
               aria-valuemax=${p}
               aria-valuenow=${u??0}
@@ -138,34 +138,34 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
           <p class="line error ${this._error?"shown":""}" role="status" aria-live="polite">${this._error?I`<ha-icon icon="mdi:alert-circle-outline"></ha-icon>${this._error}`:q}</p>
         </div>
       </ha-card>
-    `}_renderSync(t,e,s,i,r,o,n){const a=I`<option value="">${Tt(this.hass,"unchanged")}</option>`;return I`
+    `}_renderSync(t,e,s,i,r,o,n){const a=I`<option value="">${Ut(this.hass,"unchanged")}</option>`;return I`
       <form class="sync" @submit=${async t=>{t.preventDefault();const e=new FormData(t.target),s={device_id:this._config.device_id,power:"on"===e.get("power"),ldr:"on"===e.get("ldr")};for(const t of["region","color","transition"]){const i=e.get(t);i&&(s[t]=i)}const i=Number(e.get("level"));i>=1&&(s.brightness_level=i),await this._run("sync",mt,"set_assumed_state",s)&&(this._syncOpen=!1)}}>
-        <p class="muted">${Tt(this.hass,"sync_hint")}</p>
-        <label class="check"><input type="checkbox" name="power" ?checked=${t} /> ${Tt(this.hass,"on")}</label>
-        <label class="check"><input type="checkbox" name="ldr" ?checked=${r} /> ${Tt(this.hass,"ldr")}</label>
+        <p class="muted">${Ut(this.hass,"sync_hint")}</p>
+        <label class="check"><input type="checkbox" name="power" ?checked=${t} /> ${Ut(this.hass,"on")}</label>
+        <label class="check"><input type="checkbox" name="ldr" ?checked=${r} /> ${Ut(this.hass,"ldr")}</label>
         <label class="field"
-          >${Tt(this.hass,"region")}
+          >${Ut(this.hass,"region")}
           <select name="region">
             ${a}
             ${bt.map(t=>I`<option value=${t} ?selected=${t===o}>${vt(t)}</option>`)}
           </select>
         </label>
         <label class="field"
-          >${Tt(this.hass,"color")}
+          >${Ut(this.hass,"color")}
           <select name="color">
             ${a}
-            ${_t.map(t=>I`<option value=${t.key} ?selected=${t.key===e}>${Tt(this.hass,`color_${t.key}`)}</option>`)}
+            ${_t.map(t=>I`<option value=${t.key} ?selected=${t.key===e}>${Ut(this.hass,`color_${t.key}`)}</option>`)}
           </select>
         </label>
         <label class="field"
-          >${Tt(this.hass,"transition")}
+          >${Ut(this.hass,"transition")}
           <select name="transition">
             ${a}
             ${gt.map(t=>I`<option value=${t} ?selected=${t===i}>${ft(t)}</option>`)}
           </select>
         </label>
         <label class="field"
-          >${Tt(this.hass,"level")}
+          >${Ut(this.hass,"level")}
           <input type="number" name="level" min="1" max=${n} .value=${s?String(s):""} />
         </label>
         <button
@@ -173,10 +173,10 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
           class="key text ${this._busy.has("sync")?"busy":""}"
           aria-disabled=${this._busy.has("sync")?"true":"false"}
         >
-          ${Tt(this.hass,"save")}
+          ${Ut(this.hass,"save")}
         </button>
       </form>
-    `}}Ut.properties={hass:{attribute:!1},_config:{state:!0},_syncOpen:{state:!0},_busy:{state:!0},_error:{state:!0}},Ut.styles=o`
+    `}}Ot.properties={hass:{attribute:!1},_config:{state:!0},_syncOpen:{state:!0},_busy:{state:!0},_error:{state:!0}},Ot.styles=o`
     :host {
       --clt-accent: var(--primary-color);
       --clt-ease: cubic-bezier(0.16, 1, 0.3, 1);
@@ -489,7 +489,7 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
         opacity: 0.6;
       }
     }
-  `;const Ot=["--primary-color","--accent-color","--primary-text-color","--secondary-text-color","--text-primary-color","--disabled-text-color","--primary-background-color","--secondary-background-color","--card-background-color","--ha-card-background","--ha-card-border-radius","--ha-card-box-shadow","--ha-card-border-color","--ha-card-border-width","--divider-color","--error-color","--success-color","--state-icon-color","--mdc-dialog-scrim-color","--ha-font-family-body"];function Pt(t,e){const s=getComputedStyle(t);for(const t of Ot){const i=s.getPropertyValue(t);i?e.style.setProperty(t,i):e.style.removeProperty(t)}}class Rt extends nt{constructor(){super(...arguments),this._downOnBackdrop=!1,this._finish=()=>{this.isConnected&&(this.remove(),this.dispatchEvent(new Event("closed")))},this._onCancel=t=>{t.preventDefault(),this.close()},this._onPointerDown=t=>{this._downOnBackdrop=this._isBackdrop(t.target)},this._onClick=t=>{const e=this._downOnBackdrop;this._downOnBackdrop=!1,e&&this._isBackdrop(t.target)&&this.close()}}close(){const t=this._dialog;t?.open&&t.close(),this._finish()}get _dialog(){return this.renderRoot.querySelector("dialog")}_isBackdrop(t){return t===this._dialog||t instanceof HTMLElement&&(t.classList.contains("sheet")||t.classList.contains("bar"))}firstUpdated(){const t=this._dialog;"function"==typeof t.showModal?t.showModal():t.setAttribute("open","")}updated(t){if(t.has("config")&&this.config){const t=this.renderRoot.querySelector("clt-wortuhr-remote-card");t?.setConfig({...this.config,type:"custom:clt-wortuhr-remote-card"})}}render(){const t=this.config?.name||(this.hass?xt(this.hass,this.config?.device_id):"");return I`
+  `;const Pt=["--primary-color","--accent-color","--primary-text-color","--secondary-text-color","--text-primary-color","--disabled-text-color","--primary-background-color","--secondary-background-color","--card-background-color","--ha-card-background","--ha-card-border-radius","--ha-card-box-shadow","--ha-card-border-color","--ha-card-border-width","--divider-color","--error-color","--success-color","--state-icon-color","--mdc-dialog-scrim-color","--ha-font-family-body"];function Rt(t,e){const s=getComputedStyle(t);for(const t of Pt){const i=s.getPropertyValue(t);i?e.style.setProperty(t,i):e.style.removeProperty(t)}}class Ht extends nt{constructor(){super(...arguments),this._downOnBackdrop=!1,this._finish=()=>{this.isConnected&&(this.remove(),this.dispatchEvent(new Event("closed")))},this._onCancel=t=>{t.preventDefault(),this.close()},this._onPointerDown=t=>{this._downOnBackdrop=this._isBackdrop(t.target)},this._onClick=t=>{const e=this._downOnBackdrop;this._downOnBackdrop=!1,e&&this._isBackdrop(t.target)&&this.close()}}close(){const t=this._dialog;t?.open&&t.close(),this._finish()}get _dialog(){return this.renderRoot.querySelector("dialog")}_isBackdrop(t){return t===this._dialog||t instanceof HTMLElement&&(t.classList.contains("sheet")||t.classList.contains("bar"))}firstUpdated(){const t=this._dialog;"function"==typeof t.showModal?t.showModal():t.setAttribute("open","")}updated(t){if(t.has("config")&&this.config){const t=this.renderRoot.querySelector("clt-wortuhr-remote-card");t?.setConfig({...this.config,type:"custom:clt-wortuhr-remote-card"})}}render(){const t=this.config?.name||(this.hass?kt(this.hass,this.config?.device_id):"");return I`
       <dialog
         aria-label=${t}
         @cancel=${this._onCancel}
@@ -499,14 +499,14 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
       >
         <div class="sheet">
           <div class="bar">
-            <button class="close" autofocus aria-label=${Tt(this.hass,"close")} @click=${()=>this.close()}>
+            <button class="close" autofocus aria-label=${Ut(this.hass,"close")} @click=${()=>this.close()}>
               <ha-icon icon="mdi:close"></ha-icon>
             </button>
           </div>
           <clt-wortuhr-remote-card .hass=${this.hass}></clt-wortuhr-remote-card>
         </div>
       </dialog>
-    `}}Rt.properties={hass:{attribute:!1},config:{attribute:!1}},Rt.styles=o`
+    `}}Ht.properties={hass:{attribute:!1},config:{attribute:!1}},Ht.styles=o`
     :host {
       display: contents;
       --clt-ease: cubic-bezier(0.16, 1, 0.3, 1);
@@ -599,18 +599,18 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
         transform: none;
       }
     }
-  `;class Ht extends nt{constructor(){super(...arguments),this.preview=!1,this._busy=!1,this._errorTexts=new St,this._lookup=new yt}get hass(){return this._hass}set hass(t){const e=this._hass;this._hass=t,this._dialog&&(this._dialog.hass=t),this.requestUpdate("hass",e)}static getConfigElement(){return document.createElement("clt-wortuhr-card-editor")}static getStubConfig(t){const e=wt(t);return e?{device_id:e}:{}}setConfig(t){if(!t||"object"!=typeof t)throw new Error("Invalid configuration");if(void 0!==t.device_id&&"string"!=typeof t.device_id)throw new Error("device_id must be a string");if(void 0!==t.name&&"string"!=typeof t.name)throw new Error("name must be a string");if(void 0!==t.show_time&&"boolean"!=typeof t.show_time)throw new Error("show_time must be true or false");this._config={show_time:!0,...t},this._dialog&&(this._dialog.config=this._config)}getCardSize(){return 1}getGridOptions(){return{columns:6,min_columns:6,rows:1,min_rows:1}}disconnectedCallback(){window.clearTimeout(this._errorTimer),this._error=void 0,super.disconnectedCallback(),queueMicrotask(()=>{this.isConnected||(this._dialog?.close(),this._dialog=void 0)})}shouldUpdate(t){if(!t.has("hass")||t.size>1)return!0;if(!this._hass)return!0;const e=this._lookup.get(this._hass,this._config?.device_id).light;return $t(t.get("hass"),this._hass,[e])}updated(t){const e=t.get("hass");this._dialog&&t.has("hass")&&e?.themes!==this._hass?.themes&&Pt(this,this._dialog)}_open(){if(this._dialog||!this._config||this.preview)return;const t=document.createElement("clt-wortuhr-dialog");Pt(this,t),t.hass=this._hass,t.config=this._config,t.addEventListener("closed",()=>{this._dialog=void 0,this.isConnected&&this.renderRoot.querySelector("button.open")?.focus()}),this._dialog=t,document.body.appendChild(t)}async _toggle(t,e){if(this._hass&&!this._busy){this._busy=!0;try{await this._hass.callService("light",e?"turn_off":"turn_on",{entity_id:t},void 0,!1)}catch(t){this._error=await this._errorTexts.text(this._hass,t),window.clearTimeout(this._errorTimer),this._errorTimer=window.setTimeout(()=>this._error=void 0,6e3)}finally{this._busy=!1}}}_empty(t){return I`<ha-card>
+  `;class Mt extends nt{constructor(){super(...arguments),this.preview=!1,this._busy=!1,this._errorTexts=new Ct,this._lookup=new yt}get hass(){return this._hass}set hass(t){const e=this._hass;this._hass=t,this._dialog&&(this._dialog.hass=t),this.requestUpdate("hass",e)}static getConfigElement(){return document.createElement("clt-wortuhr-card-editor")}static getStubConfig(t){const e=xt(t);return e?{device_id:e}:{}}setConfig(t){if(!t||"object"!=typeof t)throw new Error("Invalid configuration");if(void 0!==t.device_id&&"string"!=typeof t.device_id)throw new Error("device_id must be a string");if(void 0!==t.name&&"string"!=typeof t.name)throw new Error("name must be a string");if(void 0!==t.show_time&&"boolean"!=typeof t.show_time)throw new Error("show_time must be true or false");this._config={show_time:!0,...t},this._dialog&&(this._dialog.config=this._config)}getCardSize(){return 1}getGridOptions(){return{columns:6,min_columns:6,rows:1,min_rows:1}}disconnectedCallback(){window.clearTimeout(this._errorTimer),this._error=void 0,super.disconnectedCallback(),queueMicrotask(()=>{this.isConnected||(this._dialog?.close(),this._dialog=void 0)})}shouldUpdate(t){if(!t.has("hass")||t.size>1)return!0;if(!this._hass)return!0;const e=this._lookup.get(this._hass,this._config?.device_id).light;return wt(t.get("hass"),this._hass,[e])}updated(t){const e=t.get("hass");this._dialog&&t.has("hass")&&e?.themes!==this._hass?.themes&&Rt(this,this._dialog)}_open(){if(this._dialog||!this._config||this.preview)return;const t=document.createElement("clt-wortuhr-dialog");Rt(this,t),t.hass=this._hass,t.config=this._config,t.addEventListener("closed",()=>{this._dialog=void 0,this.isConnected&&this.renderRoot.querySelector("button.open")?.focus()}),this._dialog=t,document.body.appendChild(t)}async _toggle(t,e){if(this._hass&&!this._busy){this._busy=!0;try{await this._hass.callService("light",e?"turn_off":"turn_on",{entity_id:t},void 0,!1)}catch(t){this._error=await this._errorTexts.text(this._hass,t),window.clearTimeout(this._errorTimer),this._errorTimer=window.setTimeout(()=>this._error=void 0,6e3)}finally{this._busy=!1}}}_empty(t){return I`<ha-card>
       <div class="tile empty">
         <span class="icon"><ha-icon icon="mdi:clock-digital"></ha-icon></span>
         <span class="secondary">${t}</span>
       </div>
-    </ha-card>`}render(){const t=this._hass;if(!t||!this._config)return q;if(!this._config.device_id)return this._empty(Tt(t,"choose_device"));const e=this._lookup.get(t,this._config.device_id).light;if(!e)return this._empty(Tt(t,"no_entities"));const s=t.states[e],i=Et(s),r="on"===s?.state,o=At(kt(s)),n=s?.attributes.brightness_level,a=s?.attributes.brightness_steps??10,c=i&&!!s?.attributes.assumed_state,l=this._config.name||xt(t,this._config.device_id),d=c?`${Tt(t,"power")} (${Tt(t,"assumed_state")})`:Tt(t,"power"),h=i?[Tt(t,r?"on":"off"),n?`${n}/${a}`:"",c?Tt(t,"assumed"):""].filter(Boolean).join(" · "):Tt(t,"unavailable");return I`
+    </ha-card>`}render(){const t=this._hass;if(!t||!this._config)return q;if(!this._config.device_id)return this._empty(Ut(t,"choose_device"));const e=this._lookup.get(t,this._config.device_id).light;if(!e)return this._empty(Ut(t,"no_entities"));const s=t.states[e],i=St(s),r="on"===s?.state,o=Et(At(s)),n=s?.attributes.brightness_level,a=s?.attributes.brightness_steps??10,c=i&&!!s?.attributes.assumed_state,l=this._config.name||kt(t,this._config.device_id),d=c?`${Ut(t,"power")} (${Ut(t,"assumed_state")})`:Ut(t,"power"),h=i?[Ut(t,r?"on":"off"),n?`${n}/${a}`:"",c?Ut(t,"assumed"):""].filter(Boolean).join(" · "):Ut(t,"unavailable");return I`
       <ha-card>
         <div class="tile" style=${o?`--clt-accent:${o}`:""}>
           <button
             class="open"
             aria-haspopup="dialog"
-            aria-label="${l}: ${Tt(t,"open_remote")}"
+            aria-label="${l}: ${Ut(t,"open_remote")}"
             @click=${this._open}
           >
             <span class="icon ${r&&i?"on":""}"><ha-icon icon="mdi:clock-digital"></ha-icon></span>
@@ -633,7 +633,7 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
           <span class="sr-only" role="status" aria-live="polite">${this._error??""}</span>
         </div>
       </ha-card>
-    `}}Ht.properties={hass:{attribute:!1,noAccessor:!0},preview:{type:Boolean},_config:{state:!0},_busy:{state:!0},_error:{state:!0}},Ht.styles=o`
+    `}}Mt.properties={hass:{attribute:!1,noAccessor:!0},preview:{type:Boolean},_config:{state:!0},_busy:{state:!0},_error:{state:!0}},Mt.styles=o`
     :host {
       --clt-accent: var(--primary-color);
       --clt-ease: cubic-bezier(0.16, 1, 0.3, 1);
@@ -786,11 +786,11 @@ const ct=1,lt=3,dt=4;class ht{constructor(t){}get _$AU(){return this._$AM._$AU}_
         opacity: 0.6;
       }
     }
-  `;const Mt=["device_id","name"],zt=[{name:"device_id",required:!0,selector:{device:{filter:{integration:mt}}}},{name:"name",selector:{text:{}}}],Nt=[...zt,{name:"show_time",selector:{boolean:{}}}];class Lt extends nt{constructor(){super(...arguments),this._label=t=>Tt(this.hass,"device_id"===t.name?"device":t.name),this._helper=t=>"name"===t.name?Tt(this.hass,"name_helper"):void 0}setConfig(t){this._config={...t}}get _isRemote(){return!!this._config?.type?.includes("remote")}_changed(t){t.stopPropagation();const e=t.detail?.value;if(!e||"object"!=typeof e)return;const s={...e};for(const t of Mt){const e=s[t];(null==e||"string"==typeof e&&""===e.trim())&&delete s[t]}this._config?.type&&(s.type=this._config.type),this._config=s,this.dispatchEvent(new CustomEvent("config-changed",{detail:{config:s},bubbles:!0,composed:!0}))}render(){if(!this.hass||!this._config)return q;const t=this._isRemote?{show_time:!0,...this._config}:this._config;return I`<ha-form
+  `;const zt=["device_id","name"],Nt=[{name:"device_id",required:!0,selector:{device:{filter:{integration:mt}}}},{name:"name",selector:{text:{}}}],Lt=[...Nt,{name:"show_time",selector:{boolean:{}}}];class Dt extends nt{constructor(){super(...arguments),this._label=t=>Ut(this.hass,"device_id"===t.name?"device":t.name),this._helper=t=>"name"===t.name?Ut(this.hass,"name_helper"):void 0}setConfig(t){this._config={...t}}get _isRemote(){return!!this._config?.type?.includes("remote")}_changed(t){t.stopPropagation();const e=t.detail?.value;if(!e||"object"!=typeof e)return;const s={...e};for(const t of zt){const e=s[t];(null==e||"string"==typeof e&&""===e.trim())&&delete s[t]}this._config?.type&&(s.type=this._config.type),this._config=s,this.dispatchEvent(new CustomEvent("config-changed",{detail:{config:s},bubbles:!0,composed:!0}))}render(){if(!this.hass||!this._config)return q;const t=this._isRemote?{show_time:!0,...this._config}:this._config;return I`<ha-form
       .hass=${this.hass}
       .data=${t}
-      .schema=${this._isRemote?Nt:zt}
+      .schema=${this._isRemote?Lt:Nt}
       .computeLabel=${this._label}
       .computeHelper=${this._helper}
       @value-changed=${this._changed}
-    ></ha-form>`}}function Dt(t,e){customElements.get(t)||customElements.define(t,e)}function Bt(t){window.customCards=window.customCards||[],window.customCards.some(e=>e.type===t.type)||window.customCards.push(t)}Lt.properties={hass:{attribute:!1},_config:{state:!0}},Dt("clt-wortuhr-remote-card",Ut),Bt({type:"clt-wortuhr-remote-card",name:"CLT Wortuhr Remote",description:"All keys of the CLT remote with state display.",preview:!0}),Dt("clt-wortuhr-card-editor",Lt),Dt("clt-wortuhr-dialog",Rt),Dt("clt-wortuhr-tile-card",Ht),Bt({type:"clt-wortuhr-tile-card",name:"CLT Wortuhr Tile",description:"Compact tile with power key. Tap to open the remote.",preview:!0}),console.info("%c CLT-WORTUHR-CARDS %c 0.1.0 ","background:#3949ab;color:#fff","");
+    ></ha-form>`}}function Bt(t,e){customElements.get(t)||customElements.define(t,e)}function jt(t){window.customCards=window.customCards||[],window.customCards.some(e=>e.type===t.type)||window.customCards.push(t)}Dt.properties={hass:{attribute:!1},_config:{state:!0}},Bt("clt-wortuhr-remote-card",Ot),jt({type:"clt-wortuhr-remote-card",name:"CLT Wortuhr Remote",description:"All keys of the CLT remote with state display.",preview:!0}),Bt("clt-wortuhr-card-editor",Dt),Bt("clt-wortuhr-dialog",Ht),Bt("clt-wortuhr-tile-card",Mt),jt({type:"clt-wortuhr-tile-card",name:"CLT Wortuhr Tile",description:"Compact tile with power key. Tap to open the remote.",preview:!0}),console.info("%c CLT-WORTUHR-CARDS %c 0.1.0 ","background:#3949ab;color:#fff","");

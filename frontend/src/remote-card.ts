@@ -10,12 +10,14 @@ import {
   TRANSITIONS,
   type ClockEntities,
   accentOf,
+  buttonDisabled,
   colorOf,
   deviceName,
   firstClockDevice,
   hassChanged,
   isAvailable,
   regionLabel,
+  remoteEntities,
   t,
   transitionLabel,
 } from "./model";
@@ -30,8 +32,8 @@ interface KeyOptions {
   label?: string;
   /** Toggle state: sets the active look and aria-pressed. */
   pressed?: boolean;
-  /** The entity behind the key does not exist. */
-  missing?: boolean;
+  /** The entity behind the key does not exist or is unavailable. */
+  disabled?: boolean;
   extraClass?: string;
   run: () => void;
 }
@@ -99,13 +101,7 @@ export class CltWortuhrRemoteCard extends LitElement {
   protected shouldUpdate(changed: PropertyValues): boolean {
     if (!changed.has("hass") || changed.size > 1) return true;
     if (!this.hass) return true;
-    const ents = this._entities();
-    return hassChanged(changed.get("hass") as HomeAssistant | undefined, this.hass, [
-      ents.light,
-      ents.transition,
-      ents.region,
-      ents.ldr,
-    ]);
+    return hassChanged(changed.get("hass") as HomeAssistant | undefined, this.hass, remoteEntities(this._entities()));
   }
 
   /** The value binding runs before the options exist on first render; set it again afterwards. */
@@ -147,7 +143,7 @@ export class CltWortuhrRemoteCard extends LitElement {
     if (entityId) this._run(key, "button", "press", { entity_id: entityId });
   }
 
-  /** One key. Busy keys stay focusable (aria-disabled), missing entities disable the key. */
+  /** One key. Busy keys stay focusable (aria-disabled), missing or unavailable entities disable the key. */
   private _key(id: string, o: KeyOptions) {
     const busy = this._busy.has(id);
     const classes = [
@@ -159,7 +155,7 @@ export class CltWortuhrRemoteCard extends LitElement {
     ].join(" ");
     return html`<button
       class=${classes}
-      ?disabled=${!!o.missing}
+      ?disabled=${!!o.disabled}
       aria-disabled=${busy ? "true" : "false"}
       aria-label=${o.text === undefined && o.label ? o.label : nothing}
       aria-pressed=${o.pressed === undefined ? nothing : o.pressed ? "true" : "false"}
@@ -170,9 +166,13 @@ export class CltWortuhrRemoteCard extends LitElement {
     </button>`;
   }
 
-  /** Key that presses one button entity of the clock. */
-  private _button(ents: ClockEntities, key: string, o: Omit<KeyOptions, "run" | "missing">) {
-    return this._key(key, { ...o, missing: !ents.buttons[key], run: () => this._press(key) });
+  /** Key that presses one button entity of the clock, disabled while the entity is unavailable. */
+  private _button(ents: ClockEntities, key: string, o: Omit<KeyOptions, "run" | "disabled">) {
+    return this._key(key, {
+      ...o,
+      disabled: buttonDisabled(this.hass!, ents.buttons[key]),
+      run: () => this._press(key),
+    });
   }
 
   private _empty(text: string) {
@@ -290,7 +290,7 @@ export class CltWortuhrRemoteCard extends LitElement {
                 this._key(`transition_${option}`, {
                   text: transitionLabel(option),
                   pressed: transition === option,
-                  missing: !ents.transition,
+                  disabled: !ents.transition,
                   run: () =>
                     ents.transition &&
                     this._run(`transition_${option}`, "select", "select_option", {
@@ -319,7 +319,7 @@ export class CltWortuhrRemoteCard extends LitElement {
                   text: "LDR",
                   label: t(hass, "ldr"),
                   pressed: ldrOn,
-                  missing: !ents.ldr,
+                  disabled: !ents.ldr,
                   run: () => ents.ldr && this._run("ldr", "switch", "toggle", { entity_id: ents.ldr }),
                 })}
                 ${this._button(ents, "mode", { text: t(hass, "mode"), label: t(hass, "mode_hint") })}

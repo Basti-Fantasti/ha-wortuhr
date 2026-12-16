@@ -17,15 +17,27 @@ from .protocol import Command
 
 @dataclass(frozen=True, kw_only=True)
 class CltButtonDescription(ButtonEntityDescription):
-    """Button bound to one remote key. CltEntity sets the translation key from key."""
+    """Button bound to one remote key. CltEntity sets the translation key from key.
+
+    manual_only buttons are unavailable while the light sensor sets the
+    brightness: the clock ignores their key then.
+    """
 
     command: Command
+    manual_only: bool = False
 
 
 def _main(
-    key: str, command: Command, icon: str, category: EntityCategory | None = None
+    key: str,
+    command: Command,
+    icon: str,
+    category: EntityCategory | None = None,
+    *,
+    manual_only: bool = False,
 ) -> CltButtonDescription:
-    return CltButtonDescription(key=key, command=command, icon=icon, entity_category=category)
+    return CltButtonDescription(
+        key=key, command=command, icon=icon, entity_category=category, manual_only=manual_only
+    )
 
 
 def _raw(command: Command) -> CltButtonDescription:
@@ -46,8 +58,8 @@ BUTTONS: tuple[CltButtonDescription, ...] = (
     _main("hour_minus", Command.HOUR_MINUS, "mdi:clock-minus-outline", EntityCategory.CONFIG),
     _main("minute_plus", Command.MINUTE_PLUS, "mdi:plus", EntityCategory.CONFIG),
     _main("minute_minus", Command.MINUTE_MINUS, "mdi:minus", EntityCategory.CONFIG),
-    _main("brighter", Command.BRIGHTER, "mdi:brightness-7"),
-    _main("darker", Command.DARKER, "mdi:brightness-5"),
+    _main("brighter", Command.BRIGHTER, "mdi:brightness-7", manual_only=True),
+    _main("darker", Command.DARKER, "mdi:brightness-5", manual_only=True),
     *(
         _raw(command)
         for command in (
@@ -85,6 +97,14 @@ class CltButton(CltEntity, ButtonEntity):
     def __init__(self, device: CltDevice, description: CltButtonDescription) -> None:
         super().__init__(device, description.key)
         self.entity_description = description
+
+    @property
+    def available(self) -> bool:
+        # CltEntity writes the state on every change of the assumed state, so
+        # this follows the light sensor switch.
+        if self.entity_description.manual_only and self._device.state.ldr:
+            return False
+        return super().available
 
     async def async_press(self) -> None:
         await self._device.async_press(self.entity_description.command)

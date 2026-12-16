@@ -83,6 +83,19 @@ export class EntityCache {
   }
 }
 
+/** Buttons the integration makes unavailable while the light sensor sets the brightness. */
+export const MANUAL_ONLY_BUTTONS = ["brighter", "darker"] as const;
+
+/** Entities whose state the remote card shows, for hassChanged. */
+export function remoteEntities(ents: ClockEntities): Array<string | undefined> {
+  return [ents.light, ents.transition, ents.region, ents.ldr, ...MANUAL_ONLY_BUTTONS.map((key) => ents.buttons[key])];
+}
+
+/** True when the key of a button entity cannot be pressed: the entity is missing or unavailable. */
+export function buttonDisabled(hass: HomeAssistant, entityId: string | undefined): boolean {
+  return !entityId || hass.states[entityId]?.state === "unavailable";
+}
+
 /** True when a hass update matters to a card that shows the given entities. */
 export function hassChanged(
   old: HomeAssistant | undefined,

@@ -61,6 +61,7 @@ Hinweise:
   Auf der niedrigsten Stufe sind die Buchstaben aus. Diese Stufe erreicht nur die Taste Dunkler.
   Bei automatischer Helligkeit zeigt das Licht keinen Helligkeitswert. Das Attribut `brightness_level` behält die zuletzt eingestellte Stufe.
 - **Heller und Dunkler:** Die Tasten wirken ebenfalls nur bei manueller Helligkeit.
+  Steht der Lichtsensor auf automatisch, sind beide Entitäten nicht verfügbar. Die Fernbedienungskarte sperrt dann ihre Tasten.
 - **Sekunden anzeigen:** Die Uhr zeigt einige Sekunden lang die laufenden Sekunden und kehrt dann zur Uhrzeit zurück.
 - **Roh-Tasten Lichtsensor und Region:** Ein einzelner Druck zeigt die Einstellung auf der Uhr nur an und schaltet sie nicht um.
   Zum Umschalten dienen der Schalter Lichtsensor und die Auswahl Region.
@@ -168,4 +169,4 @@ Die Uhr nimmt nur eine Verbindung an. Vorher die Integration deaktivieren oder �
 ## Entwicklung
 
 - Python-Tests: `.\tools\run-tests.ps1` führt `pytest` mit `uv` in WSL aus. Weitere Argumente gehen an `pytest`.
-- Karten: In `frontend/` mit `npm install` und `npm run build` bauen. Das Ergebnis landet in `custom_components/clt_wortuhr/www/clt-wortuhr-cards.js` und wird eingecheckt. `npm run lint` prüft die Typen.
+- Karten: In `frontend/` mit `npm install` und `npm run build` bauen. Das Ergebnis landet in `custom_components/clt_wortuhr/www/clt-wortuhr-cards.js` und wird eingecheckt. `npm run lint` prüft die Typen, `npm test` die Hilfsfunktionen der Karten.
