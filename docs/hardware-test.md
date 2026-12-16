@@ -32,8 +32,12 @@ Notifications nicht mehr aktiv.
 2. `brighter` einzeln senden und mitzählen, bis sich nichts mehr ändert
 - Wirkt nur bei manueller Helligkeit (`ldr` auf M). Bei LDR = A ändert sich nichts sichtbar.
   Die Uhr zeigt die Stufe kurz als Balkengrafik an.
-- Anzahl sichtbarer Stufen (inkl. Minimum): 10 (dunkelste Stufe „aus“ + 9 Stufen; vom Minimum aus
+- Anzahl sichtbarer Stufen (inkl. Minimum): 10 (Minimum + 9 Stufen; vom Minimum aus
   ist nach 9 × `brighter` das Maximum erreicht)
+- Korrektur aus der Abnahme am 2026-12-16: Die dunkelste Stufe ist nicht „aus“. Die Balkenanzeige
+  zeigt dort 0 Balken, die Buchstaben leuchten schwach weiter. Mit der Fernbedienung geht die
+  Anzeige linear von 0 bis 9 Balken. Der 1. Druck auf Heller/Dunkler zeigt nur die Balkenanzeige,
+  erst jeder weitere Druck ändert die Stufe. Die Anzeige bleibt etwa 3 s nach dem letzten Druck stehen.
 - Verhalten beim weiteren `darker` am Minimum (bleibt / springt): bleibt
 - Verhalten beim weiteren `brighter` am Maximum (bleibt / springt): bleibt
 
@@ -84,7 +88,7 @@ Uhr kurz vom Strom trennen.
 
 | Konstante | Datei | Wert vorher | Wert nachher |
 |---|---|---|---|
-| `DEFAULT_BRIGHTNESS_STEPS` | `const.py` | 10 | 10 (Minimum wirkt wie „aus“) |
+| `DEFAULT_BRIGHTNESS_STEPS` | `const.py` | 10 | 10 (Minimum: 0 Balken, Buchstaben sichtbar) |
 | `DEFAULT_COMMAND_DELAY_MS` | `const.py` | 150 | 150 (Ausfälle erst unter ~60 ms) |
 | Farbe schaltet ein | `light.py` `async_turn_on` | nein | nein, Farbe wird bei „aus“ ignoriert |
 | Notifications auswerten | Design | nein | nein, das Modul sendet nichts |
@@ -94,3 +98,29 @@ Uhr kurz vom Strom trennen.
 | Region | Design | rohe Taste | Auswahlliste, 11 Einträge |
 
 Getestet am 2026-12-15 mit `BT22191`, Windows 11, bleak 3.1.0.
+
+## Abnahme Integration – verlorene Befehle
+
+Bei der Abnahme der Integration am 2026-12-16 fehlte bei längeren Folgen von Helligkeitsbefehlen
+eine Stufe. Gemessen mit `BT22191` über Home Assistant:
+
+- Folgen mit 13 und 14 Befehlen kamen vollständig an.
+- Folgen mit 17 und 21 Befehlen verloren genau einen Befehl, bei 150, 300 und 1000 ms Pause.
+- Bei 1000 ms Pause war zu sehen, dass der 17. Befehl keine Wirkung hatte.
+- 18 Befehle in zwei Aufträgen verloren ebenfalls einen Befehl.
+- 19 Befehle mit 5 s Pause dazwischen verloren ebenfalls einen. Die Pause und die Rückkehr der
+  Anzeige zur Uhrzeit setzen die Zählung nicht zurück.
+- Nach dem Neuladen der Integration (neue BLE-Verbindung) verloren zwei 21er-Folgen nacheinander
+  je einen Befehl: Schreibvorgang Nr. 17 und Nr. 33 der Verbindung.
+
+Ergebnis: Die Uhr verliert jeden 16. Schreibvorgang seit dem Verbindungsaufbau (Nr. 17, 33, 49 …),
+unabhängig von der Pause. Ein neuer Verbindungsaufbau startet die Zählung neu. Die Hersteller-App
+sendet dasselbe Format, geprüft wurde sie darauf nicht. Alle Befehle haben 8 Ziffern. Ob die Uhr Befehle
+oder Bytes zählt (16 × 9 = 144), lässt sich daher nicht unterscheiden.
+
+Abhilfe: `CltClient` zählt die Schreibvorgänge der aktuellen Verbindung. Vor jedem Schreibvorgang,
+der verloren ginge, schreibt er einen Füllbefehl `00000000\n`. Er ist 9 Byte lang wie ein echter
+Befehl. Der Wert 0 ist keine Taste der Fernbedienung. Nach dem Füllbefehl wartet er die Befehlspause
+ab, höchstens aber 150 ms, damit Lichtsensor und Region ihr 1,5-s-Fenster behalten. Dann folgt der
+eigentliche Befehl. Der Füllbefehl ändert den angenommenen Zustand nicht und steht in der Diagnose
+als `FILLER`.

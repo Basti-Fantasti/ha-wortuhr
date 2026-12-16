@@ -230,3 +230,149 @@ async def test_brightness_buttons_follow_clock_availability(
     fake_clients[0].set_connected(True)
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
+
+
+class FakeTime:
+    """Monotonic clock and sleep for the brightness bar timing."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self.sleeps.append(delay)
+        self.now += delay
+
+
+@pytest.fixture
+def fake_time(setup_entry: MockConfigEntry) -> FakeTime:
+    fake = FakeTime()
+    device: CltDevice = setup_entry.runtime_data
+    device._monotonic = fake.monotonic
+    device._sleep = fake.sleep
+    return fake
+
+
+async def _press(hass: HomeAssistant, key: str) -> None:
+    entity_id = entity_id_for(hass, BUTTON_DOMAIN, key)
+    await hass.services.async_call(BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+
+
+@pytest.mark.parametrize(
+    ("key", "command", "level"), [("brighter", Command.BRIGHTER, 4), ("darker", Command.DARKER, 2)]
+)
+async def test_brightness_button_wakes_the_bar_first(
+    hass: HomeAssistant,
+    setup_entry: MockConfigEntry,
+    fake_clients: list[FakeClient],
+    fake_time: FakeTime,
+    key: str,
+    command: Command,
+    level: int,
+) -> None:
+    # The first press only shows the bar graph, the second one changes the level.
+    setup_entry.runtime_data.set_assumed(level=3)
+    await _press(hass, key)
+    assert fake_clients[0].calls == [([command, command], None, False)]
+    assert setup_entry.runtime_data.state.level == level
+    assert fake_time.sleeps == []
+
+
+async def test_brightness_button_while_the_bar_is_visible_sends_one_press(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], fake_time: FakeTime
+) -> None:
+    setup_entry.runtime_data.set_assumed(level=3)
+    await _press(hass, "brighter")
+    fake_time.now += 1.9
+    await _press(hass, "darker")
+    assert fake_clients[0].calls[1] == ([Command.DARKER], None, False)
+    assert setup_entry.runtime_data.state.level == 3
+    assert fake_time.sleeps == []
+
+
+async def test_brightness_button_waits_until_the_bar_is_surely_gone(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], fake_time: FakeTime
+) -> None:
+    # Between 2.0 and 3.5 s the bar may or may not still be up.
+    setup_entry.runtime_data.set_assumed(level=3)
+    await _press(hass, "brighter")
+    fake_time.now += 2.5
+    await _press(hass, "brighter")
+    assert fake_time.sleeps == [pytest.approx(1.0)]
+    assert fake_clients[0].calls[1] == ([Command.BRIGHTER, Command.BRIGHTER], None, False)
+    assert setup_entry.runtime_data.state.level == 5
+
+
+async def test_brightness_button_after_the_bar_is_gone_wakes_it_again(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], fake_time: FakeTime
+) -> None:
+    setup_entry.runtime_data.set_assumed(level=3)
+    await _press(hass, "brighter")
+    fake_time.now += 3.5
+    await _press(hass, "darker")
+    assert fake_clients[0].calls[1] == ([Command.DARKER, Command.DARKER], None, False)
+    assert setup_entry.runtime_data.state.level == 3
+    assert fake_time.sleeps == []
+
+
+async def test_brightness_button_right_after_a_brightness_run_sends_one_press(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], fake_time: FakeTime
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    await device.async_set_level(5)
+    fake_time.now += 0.5
+    await _press(hass, "brighter")
+    assert fake_clients[0].calls[-1] == ([Command.BRIGHTER], None, False)
+    assert device.state.level == 6
+
+
+async def test_single_brightness_press_changes_the_level_only_while_the_bar_is_up(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], fake_time: FakeTime
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(level=5)
+    await device.async_press(Command.BRIGHTER)  # only shows the bar
+    assert device.state.level == 5
+    fake_time.now += 2.9
+    await device.async_press(Command.BRIGHTER)
+    assert device.state.level == 6
+    fake_time.now += 3.0  # the bar is gone again
+    await device.async_press(Command.DARKER)
+    assert device.state.level == 6
+    fake_time.now += 0.1
+    await device.async_press(Command.DARKER)
+    assert device.state.level == 5
+    assert fake_clients[0].calls == [
+        ([Command.BRIGHTER], None, False),
+        ([Command.BRIGHTER], None, False),
+        ([Command.DARKER], None, False),
+        ([Command.DARKER], None, False),
+    ]
+
+
+async def test_other_keys_do_not_keep_the_bar_up(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], fake_time: FakeTime
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(level=5)
+    await device.async_press(Command.BRIGHTER)
+    fake_time.now += 2.0
+    await device.async_press(Command.RED)
+    fake_time.now += 1.0
+    await device.async_press(Command.BRIGHTER)
+    assert device.state.level == 5
+
+
+async def test_brightness_press_while_off_does_not_show_the_bar(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient], fake_time: FakeTime
+) -> None:
+    device: CltDevice = setup_entry.runtime_data
+    device.set_assumed(power=False, level=5)
+    await device.async_press(Command.DARKER)
+    device.set_assumed(power=True)
+    fake_time.now += 1.0
+    await device.async_press(Command.DARKER)
+    assert device.state.level == 5

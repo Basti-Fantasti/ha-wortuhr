@@ -18,13 +18,20 @@ DEFAULT_COMMAND_DELAY_MS: Final = 150
 DEFAULT_KEEP_CONNECTED: Final = True
 DEFAULT_INITIAL_REGION: Final = "DE"
 
-# Level 1 switches the letters off, HA brightness maps to 2..steps.
+# HA brightness maps to all levels 1..steps. Level 1 is the darkest one, the
+# letters stay visible there.
 MIN_BRIGHTNESS_STEPS: Final = 3
 MAX_BRIGHTNESS_STEPS: Final = 64
 # The hardware test lost commands below about 60 ms, hence the minimum. LDR and REGION need
 # several presses, each within about 1.5 s of the previous one, so the pause
 # must stay well below that window.
 MIN_COMMAND_DELAY_MS: Final = 60
+# The first BRIGHTER/DARKER press only shows the brightness bar graph; each
+# press while it is up changes the level. The bar goes about 3 s after the last
+# brightness press. Seconds since that press:
+BAR_TIMEOUT: Final = 3.0  # a press from here on only shows the bar again
+BAR_VISIBLE: Final = 2.0  # below this the bar is surely still up
+BAR_GONE: Final = 3.5  # from here on the bar is surely gone
 MAX_COMMAND_DELAY_MS: Final = 1000
 
 IDENTIFY_TOGGLES: Final = 4

@@ -8,7 +8,7 @@ import pytest
 from bleak.exc import BleakError
 
 from custom_components.clt_wortuhr.client import SEQUENCE_SETTLE, CltClient, CltConnectionError
-from custom_components.clt_wortuhr.protocol import Command, encode
+from custom_components.clt_wortuhr.protocol import FILLER, FILLER_PAUSE, FILLER_PERIOD, Command, encode
 
 real_sleep = asyncio.sleep
 
@@ -568,3 +568,129 @@ async def test_poke_skips_backoff_sleep() -> None:
         await asyncio.sleep(0)
     assert client.connected
     await client.stop()
+
+
+# The clock loses every 16th write of a connection (#17, #33, ...); a filler takes its place.
+ROTATION = [Command.RED, Command.GREEN, Command.DARK_BLUE, Command.PINK, Command.WHITE]
+
+
+def numbered(count: int) -> list[Command]:
+    return [ROTATION[i % len(ROTATION)] for i in range(count)]
+
+
+def test_filler_constants() -> None:
+    assert FILLER_PERIOD == 16
+    assert FILLER == b"00000000\n"
+    assert len(FILLER) == len(encode(Command.POWER))
+
+
+async def test_filler_before_every_16th_write_of_a_connection() -> None:
+    fake = FakeBleakClient()
+    sent: list[Command] = []
+    sleeps = Sleeps()
+    client = make_client(FakeConnector(fake), command_delay=0.15, on_sent=sent.append, sleep=sleeps)
+    await client.start()
+    commands = numbered(40)
+    assert await client.send(commands) is True
+    await client.stop()
+    real = [encode(c) for c in commands]
+    # Write #17 and #33 are fillers, 42 writes in all.
+    assert fake.writes == real[:16] + [FILLER] + real[16:31] + [FILLER] + real[31:]
+    assert sent == commands
+    # The filler is followed by the command delay, capped at FILLER_PAUSE.
+    assert sleeps.calls == [0.15] * 42
+    names = [c.name for c in commands]
+    expected_log = names[:16] + ["FILLER"] + names[16:31] + ["FILLER"] + names[31:]
+    assert [name for _, name in client.history] == expected_log[-20:]
+
+
+async def test_filler_pause_stays_short_with_a_long_command_delay() -> None:
+    # LDR and REGION need each press within about 1.5 s of the previous one.
+    sleeps = Sleeps()
+    client = make_client(FakeConnector(FakeBleakClient()), command_delay=1.0, sleep=sleeps)
+    await client.start()
+    assert await client.send(numbered(17)) is True
+    await client.stop()
+    assert sleeps.calls == [1.0] * 16 + [FILLER_PAUSE] + [1.0]
+
+
+async def test_filler_count_spans_jobs_on_one_connection() -> None:
+    fake = FakeBleakClient()
+    sent: list[Command] = []
+    client = make_client(FakeConnector(fake), on_sent=sent.append)
+    await client.start()
+    for command in numbered(17):
+        assert await client.send([command]) is True
+    await client.stop()
+    real = [encode(c) for c in numbered(17)]
+    assert fake.writes == real[:16] + [FILLER] + real[16:]
+    assert sent == numbered(17)
+
+
+async def test_new_connection_resets_the_filler_count() -> None:
+    fake = FakeBleakClient()
+    connector = FakeConnector(fake)
+    client = make_client(connector)
+    await client.start()
+    assert await client.send(numbered(10)) is True
+    fake.is_connected = False  # link lost: the next job connects again
+    assert await client.send(numbered(17)) is True
+    await client.stop()
+    assert connector.connects == 2
+    real = [encode(c) for c in numbered(17)]
+    assert fake.writes == [encode(c) for c in numbered(10)] + real[:16] + [FILLER] + real[16:]
+
+
+async def test_failed_filler_is_retried_after_reconnect_without_filler() -> None:
+    fake = FakeBleakClient(fail_on={16})  # the 17th write attempt is the filler
+    connector = FakeConnector(fake)
+    sent: list[Command] = []
+    client = make_client(connector, on_sent=sent.append)
+    await client.start()
+    assert await client.send(numbered(16)) is True
+    assert await client.send([Command.YELLOW]) is True
+    await client.stop()
+    # The new connection starts counting at 0, so no filler is due.
+    assert fake.writes == [encode(c) for c in numbered(16)] + [encode(Command.YELLOW)]
+    assert connector.connects == 2
+    assert sent == [*numbered(16), Command.YELLOW]
+
+
+async def test_failed_filler_inside_a_sequence_reports_only_real_commands() -> None:
+    fake = FakeBleakClient(fail_on={16})  # the filler before the second LDR
+    connector = FakeConnector(fake)
+    sent: list[Command] = []
+    client = make_client(connector, on_sent=sent.append, sleep=Sleeps())
+    await client.start()
+    assert await client.send(numbered(15)) is True
+    with pytest.raises(CltConnectionError) as info:
+        await client.send([Command.LDR, Command.LDR], sequence=True)
+    assert info.value.sent == 1
+    await client.stop()
+    assert fake.writes == [encode(c) for c in numbered(15)] + [encode(Command.LDR)]
+    assert sent == [*numbered(15), Command.LDR]
+    assert connector.connects == 1
+
+
+async def test_filler_counts_in_a_sequence_job_but_not_in_its_sent_count() -> None:
+    block = asyncio.Event()  # never set
+    calls: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        calls.append(delay)
+        if len(calls) == 18:  # the delay after the second LDR, after the filler
+            await block.wait()
+
+    fake = FakeBleakClient()
+    client = make_client(FakeConnector(fake), command_delay=0.1, sleep=sleep)
+    await client.start()
+    first = asyncio.create_task(client.send(numbered(15)))
+    await run_loop()
+    assert await first is True
+    job = asyncio.create_task(client.send([Command.LDR, Command.LDR], sequence=True))
+    await run_loop()
+    await client.stop()
+    with pytest.raises(CltConnectionError) as info:
+        await job
+    assert info.value.sent == 2
+    assert fake.writes[15:] == [encode(Command.LDR), FILLER, encode(Command.LDR)]

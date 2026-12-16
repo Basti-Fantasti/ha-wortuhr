@@ -2,7 +2,8 @@
 
 Keeps a connection (or connects on demand), serializes all writes through a
 queue with a pause between commands and retries a failed write once after a
-reconnect. Has no Home Assistant dependency so it can be tested on its own.
+reconnect. Writes a filler where the clock would lose a command (protocol.FILLER).
+Has no Home Assistant dependency so it can be tested on its own.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from bleak_retry_connector import (
     establish_connection,
 )
 
-from .protocol import CHAR_UUID, Command, encode
+from .protocol import CHAR_UUID, FILLER, FILLER_PAUSE, FILLER_PERIOD, Command, encode
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -102,6 +103,8 @@ class CltClient:
         self._listeners: list[Callable[[bool], None]] = []
         self._backoff = BACKOFF_MIN
         self._stopping = False
+        # Writes on the current connection, fillers included.
+        self._writes = 0
         self.history: deque[tuple[float, str]] = deque(maxlen=20)
 
     # ------------------------------------------------------------------ public
@@ -233,7 +236,10 @@ class CltClient:
                 client = await self._ensure_connected()
                 if job.superseded:  # replaced while connecting
                     return False
-                await client.write_gatt_char(CHAR_UUID, encode(command), response=False)
+                # The clock would lose this write: a filler takes its place.
+                filler = self._writes > 0 and self._writes % FILLER_PERIOD == 0
+                data = FILLER if filler else encode(command)
+                await client.write_gatt_char(CHAR_UUID, data, response=False)
             except (*_CONNECTION_ERRORS, CltConnectionError) as err:
                 if job.sequence and index > 0:
                     await self._drop_connection()
@@ -243,6 +249,11 @@ class CltClient:
                 retried = True
                 _LOGGER.debug("%s: write failed (%s), reconnecting", self._name, err)
                 await self._drop_connection()
+                continue
+            self._writes += 1
+            if filler:
+                self.history.append((time.time(), "FILLER"))
+                await self._sleep(min(self._delay, FILLER_PAUSE))
                 continue
             job.sent += 1
             self.history.append((time.time(), command.name))
@@ -294,6 +305,7 @@ class CltClient:
             except _CONNECTION_ERRORS as err:
                 raise CltConnectionError(str(err)) from err
             self._client = client
+            self._writes = 0
             self._backoff = BACKOFF_MIN
             _LOGGER.info("%s: connected", self._name)
             self._notify_listeners(True)

@@ -59,9 +59,14 @@ Hinweise:
   Eine Farbe über das Licht oder die Auswahl Farbe zu setzen funktioniert trotzdem: Die Integration schaltet erst ein und sendet dann die Farbe.
 - **Helligkeit:** Sie wirkt nur bei manueller Helligkeit. Steht der Lichtsensor auf automatisch, schaltet die Integration ihn vorher selbst auf manuell.
   Die Integration fährt erst auf die niedrigste Stufe und zählt dann hoch. Das dauert je nach Stufenzahl einige Sekunden.
-  Auf der niedrigsten Stufe sind die Buchstaben aus. Diese Stufe erreicht nur die Taste Dunkler.
+  HA-Helligkeit 1 bis 255 verteilt sich gleichmäßig auf alle Stufen. Auf der niedrigsten Stufe zeigt die Balkenanzeige der Uhr keinen Balken, die Buchstaben leuchten aber noch schwach.
   Bei automatischer Helligkeit zeigt das Licht keinen Helligkeitswert. Das Attribut `brightness_level` behält die zuletzt eingestellte Stufe.
 - **Heller und Dunkler:** Die Tasten wirken ebenfalls nur bei manueller Helligkeit.
+  Jeder Druck ändert die Helligkeit um genau eine Stufe.
+  Die Uhr zeigt beim ersten Druck nur die Balkenanzeige. Erst weitere Drücke ändern die Stufe, solange die Anzeige sichtbar ist.
+  Sie verschwindet etwa 3 Sekunden nach dem letzten Druck.
+  Ist sie nicht sichtbar, sendet die Integration deshalb zwei Drücke.
+  War der letzte Druck 2 bis 3,5 Sekunden her, wartet die Integration vorher, bis die Anzeige sicher aus ist.
   Steht der Lichtsensor auf automatisch, sind beide Entitäten nicht verfügbar. Die Fernbedienungskarte sperrt dann ihre Tasten.
 - **Sekunden anzeigen:** Die Uhr zeigt einige Sekunden lang die laufenden Sekunden und kehrt dann zur Uhrzeit zurück.
 - **Roh-Tasten Lichtsensor und Region:** Ein einzelner Druck zeigt die Einstellung auf der Uhr nur an und schaltet sie nicht um.
@@ -112,11 +117,12 @@ Unter Einstellungen → Geräte & Dienste → CLT Wortuhr → Konfigurieren:
 
 | Option | Standard | Bereich | Zweck |
 |---|---|---|---|
-| Helligkeitsstufen | 10 | 3 bis 64 | Anzahl der Stufen der Uhr, mitgezählt die niedrigste, bei der die Buchstaben aus sind |
+| Helligkeitsstufen | 10 | 3 bis 64 | Anzahl der Stufen der Uhr, mitgezählt die niedrigste (Balkenanzeige ohne Balken) |
 | Pause zwischen Befehlen | 150 ms | 60 bis 1000 ms | Abstand zwischen zwei gesendeten Befehlen |
 | Verbindung halten | an | an/aus | aus: nur zum Senden verbinden und nach 30 Sekunden trennen |
 
 Im Test gingen Befehle erst bei Pausen unter etwa 60 ms verloren. Die 150 ms lassen Reserve für den Bluetooth-Stack von Home Assistant.
+Unabhängig von der Pause verliert die Uhr jeden 16. Befehl einer Bluetooth-Verbindung. Die Integration sendet an dieser Stelle einen Füllbefehl, den die Uhr ignoriert. Er erscheint in der Diagnose als `FILLER`.
 Mehr als 1000 ms sind nicht möglich: Lichtsensor und Region brauchen mehrere Tastendrücke im Abstand von höchstens etwa 1,5 Sekunden.
 
 Eine geänderte Option lädt die Integration neu.

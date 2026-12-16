@@ -20,11 +20,13 @@ class CltButtonDescription(ButtonEntityDescription):
     """Button bound to one remote key. CltEntity sets the translation key from key.
 
     manual_only buttons are unavailable while the light sensor sets the
-    brightness: the clock ignores their key then.
+    brightness: the clock ignores their key then. A brightness_step button
+    changes the brightness by exactly one step.
     """
 
     command: Command
     manual_only: bool = False
+    brightness_step: bool = False
 
 
 def _main(
@@ -34,9 +36,15 @@ def _main(
     category: EntityCategory | None = None,
     *,
     manual_only: bool = False,
+    brightness_step: bool = False,
 ) -> CltButtonDescription:
     return CltButtonDescription(
-        key=key, command=command, icon=icon, entity_category=category, manual_only=manual_only
+        key=key,
+        command=command,
+        icon=icon,
+        entity_category=category,
+        manual_only=manual_only,
+        brightness_step=brightness_step,
     )
 
 
@@ -58,8 +66,8 @@ BUTTONS: tuple[CltButtonDescription, ...] = (
     _main("hour_minus", Command.HOUR_MINUS, "mdi:clock-minus-outline", EntityCategory.CONFIG),
     _main("minute_plus", Command.MINUTE_PLUS, "mdi:plus", EntityCategory.CONFIG),
     _main("minute_minus", Command.MINUTE_MINUS, "mdi:minus", EntityCategory.CONFIG),
-    _main("brighter", Command.BRIGHTER, "mdi:brightness-7", manual_only=True),
-    _main("darker", Command.DARKER, "mdi:brightness-5", manual_only=True),
+    _main("brighter", Command.BRIGHTER, "mdi:brightness-7", manual_only=True, brightness_step=True),
+    _main("darker", Command.DARKER, "mdi:brightness-5", manual_only=True, brightness_step=True),
     *(
         _raw(command)
         for command in (
@@ -107,4 +115,7 @@ class CltButton(CltEntity, ButtonEntity):
         return super().available
 
     async def async_press(self) -> None:
+        if self.entity_description.brightness_step:
+            await self._device.async_step_brightness(self.entity_description.command)
+            return
         await self._device.async_press(self.entity_description.command)

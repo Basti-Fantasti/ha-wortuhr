@@ -64,22 +64,22 @@ async def test_rainbow_effect(
 async def test_brightness_goes_through_minimum(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
-    await _call(hass, SERVICE_TURN_ON, **{ATTR_BRIGHTNESS: 128})
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_BRIGHTNESS: 142})
     assert fake_clients[0].sent == [Command.DARKER] * 12 + [Command.BRIGHTER] * 5
     state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
-    assert state.attributes[ATTR_BRIGHTNESS] == 128
+    assert state.attributes[ATTR_BRIGHTNESS] == 142
     assert state.attributes["brightness_level"] == 6
     assert state.attributes["brightness_steps"] == 10
 
 
-async def test_lowest_brightness_keeps_letters_visible(
+async def test_lowest_brightness_is_the_darkest_level(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
-    # Level 1 switches the letters off, so HA brightness 1 maps to level 2.
+    # The darkest level shows no bar, but the letters stay visible (dim).
     await _call(hass, SERVICE_TURN_ON, **{ATTR_BRIGHTNESS: 1})
-    assert fake_clients[0].sent == [Command.DARKER] * 12 + [Command.BRIGHTER]
+    assert fake_clients[0].sent == [Command.DARKER] * 12
     state = hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock"))
-    assert state.attributes["brightness_level"] == 2
+    assert state.attributes["brightness_level"] == 1
     assert state.attributes[ATTR_BRIGHTNESS] == 1
 
 
@@ -128,7 +128,7 @@ async def test_color_and_brightness_from_off(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
     setup_entry.runtime_data.set_assumed(power=False)
-    await _call(hass, SERVICE_TURN_ON, **{ATTR_HS_COLOR: (120, 100), ATTR_BRIGHTNESS: 128})
+    await _call(hass, SERVICE_TURN_ON, **{ATTR_HS_COLOR: (120, 100), ATTR_BRIGHTNESS: 142})
     assert fake_clients[0].sent == (
         [Command.POWER, Command.GREEN] + [Command.DARKER] * 12 + [Command.BRIGHTER] * 5
     )

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 import logging
+import time
 from typing import Any
 
 from bleak.backends.device import BLEDevice
@@ -19,6 +20,9 @@ from homeassistant.helpers.storage import Store
 
 from .client import CltClient, CltConnectionError
 from .const import (
+    BAR_GONE,
+    BAR_TIMEOUT,
+    BAR_VISIBLE,
     CONF_BRIGHTNESS_STEPS,
     CONF_COMMAND_DELAY_MS,
     CONF_INITIAL_LDR,
@@ -50,7 +54,14 @@ def storage_key(entry_id: str) -> str:
 class CltDevice:
     """Everything Home Assistant knows about one clock."""
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self.hass = hass
         self.entry = entry
         self.address: str = entry.data[CONF_ADDRESS]
@@ -77,6 +88,10 @@ class CltDevice:
         # LDR and REGION sequences are planned from the assumed state, so they
         # must not overlap: a second plan would start from a stale value.
         self._sequence_lock = asyncio.Lock()
+        self._monotonic = monotonic
+        self._sleep = sleep
+        # When the last BRIGHTER/DARKER was sent to a clock that was on.
+        self._last_bar_press: float | None = None
         self.client = CltClient(
             self.name,
             self._ble_device,
@@ -278,6 +293,28 @@ class CltDevice:
             return
         await self.async_send([command], sequence=command in (Command.LDR, Command.REGION))
 
+    async def async_step_brightness(self, command: Command) -> None:
+        """Change the brightness by one step with BRIGHTER or DARKER.
+
+        A press while the bar graph is hidden only shows it, so then a second
+        press follows in the same job. While it is unclear whether the bar is
+        still up, this waits until it is surely gone. The assumed state follows
+        from the sent presses (_on_sent). While the clock is assumed off, a
+        single press is sent as the user pressed it.
+        """
+        if command not in (Command.BRIGHTER, Command.DARKER):
+            raise ValueError(f"{command} is not a brightness key")
+        presses = [command]
+        while self.state.power:
+            elapsed = self._bar_elapsed()
+            if elapsed is not None and elapsed < BAR_VISIBLE:
+                break
+            if elapsed is None or elapsed >= BAR_GONE:
+                presses = [command, command]
+                break
+            await self._sleep(BAR_GONE - elapsed)
+        await self.async_send(presses)
+
     @callback
     def set_assumed(self, **changes: Any) -> None:
         """Overwrite parts of the assumed state without sending anything."""
@@ -361,8 +398,20 @@ class CltDevice:
         self._present = False
         self._notify()
 
+    def _bar_elapsed(self) -> float | None:
+        """Seconds since the last brightness press, None if there was none."""
+        if self._last_bar_press is None:
+            return None
+        return self._monotonic() - self._last_bar_press
+
     @callback
     def _on_sent(self, command: Command) -> None:
+        if command in (Command.BRIGHTER, Command.DARKER) and self.state.power:
+            # A press while the bar graph is hidden only shows it.
+            elapsed = self._bar_elapsed()
+            self._last_bar_press = self._monotonic()
+            if elapsed is None or elapsed >= BAR_TIMEOUT:
+                return
         self._set_state(apply(self.state, command, steps=self.steps))
 
     @callback

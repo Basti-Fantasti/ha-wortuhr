@@ -52,7 +52,7 @@
           "keep_connected": "Verbindung halten"
         },
         "data_description": {
-          "brightness_steps": "Anzahl der Helligkeitsstufen der Uhr, mitgezählt die niedrigste, bei der die Buchstaben aus sind.",
+          "brightness_steps": "Anzahl der Helligkeitsstufen der Uhr, mitgezählt die niedrigste. Die Balkenanzeige der Uhr zeigt dort keinen Balken.",
           "command_delay_ms": "Unter etwa 60 ms gingen Befehle verloren. Höchstens 1000 ms, weil Lichtsensor und Region mehrere schnelle Tastendrücke brauchen.",
           "keep_connected": "Aus: nur zum Senden verbinden, nach 30 Sekunden trennen."
         }

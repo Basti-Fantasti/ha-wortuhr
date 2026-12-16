@@ -70,7 +70,10 @@ Getestet am 2026-12-15 an `BT22191` (Windows 11, bleak 3.1.0). Protokoll:
 - **Rückmeldungen:** Die Uhr sendet nie Notifications, auch nicht bei IR-Tasten.
   Die IR-Fernbedienung funktioniert bei bestehender BLE-Verbindung weiter.
 - **Dauerverbindung:** 900 s ohne Abbruch durch das Modul.
-- **Helligkeit:** 10 Positionen. Die unterste schaltet die Buchstaben aus. An
+- **Helligkeit:** 10 Positionen. Die Balkenanzeige zeigt 0 bis 9 Balken. Bei 0
+  Balken leuchten die Buchstaben schwach weiter (Korrektur aus der Abnahme am
+  2026-12-16). Der erste Druck auf Heller/Dunkler zeigt nur die Balkenanzeige,
+  sie bleibt etwa 3 s nach dem letzten Druck stehen. An
   beiden Enden bleibt die Stufe stehen. Heller/Dunkler wirken nur bei manueller
   Helligkeit (LDR = „M“). Bei LDR = „A“ ändern sie nichts.
 - **Farbe bei ausgeschalteter Uhr:** wird ignoriert und nicht gespeichert. Eine
@@ -168,10 +171,12 @@ Normal/Fade/Matrix/Slide sind Übergangsanimationen und bekommen ein eigenes
   `turn_off` umgekehrt. `turn_on` mit Farbe aus „aus“ sendet erst Ein/Aus, dann
   die Farbe.
 - **Helligkeit:** Absolut setzen mit (Stufen + 2) × Dunkler, danach k × Heller.
-  HA-Helligkeit 1–255 landet auf Stufe 2 bis Stufen. Stufe 1 schaltet die
-  Buchstaben aus und ist nur über die Taste Dunkler erreichbar. Steht der LDR
+  HA-Helligkeit 1–255 verteilt sich linear auf Stufe 1 bis Stufen. Steht der LDR
   auf automatisch, schaltet die Integration ihn vorher auf manuell (2 × LDR).
-  Die Tasten Heller/Dunkler ändern den angenommenen Wert um eine Stufe,
+  Die Tasten Heller/Dunkler ändern die Stufe um genau eins. Ist die
+  Balkenanzeige nicht sicher sichtbar, senden sie einen Weckdruck und den
+  eigentlichen Druck. Ein gesendeter Heller/Dunkler-Druck ändert den
+  angenommenen Wert nur, wenn der vorige weniger als 3 s zurückliegt,
   begrenzt auf den gültigen Bereich, und nur bei manuellem LDR.
 - **LDR:** Der Schalter sendet bei einer Änderung 2 × LDR (der erste Druck
   zeigt nur an). Ein einzelner Druck auf die Rohtaste ändert den angenommenen

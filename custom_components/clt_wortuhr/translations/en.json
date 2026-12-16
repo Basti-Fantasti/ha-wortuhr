@@ -52,7 +52,7 @@
           "keep_connected": "Keep connection open"
         },
         "data_description": {
-          "brightness_steps": "Number of brightness levels of the clock, including the lowest, which switches the letters off.",
+          "brightness_steps": "Number of brightness levels of the clock, including the lowest. The bar graph of the clock shows no bar there.",
           "command_delay_ms": "Commands got lost below about 60 ms. At most 1000 ms, because light sensor and region changes need several key presses in quick succession.",
           "keep_connected": "Off: connect only when sending, disconnect after 30 seconds."
         }
