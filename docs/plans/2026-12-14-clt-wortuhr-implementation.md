@@ -2185,8 +2185,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
         "data": { "address": "Clock" }
       },
       "bluetooth_confirm": {
-        "title": "CLT word clock {name}",
-        "description": "Address: {address}\nSignal: {rssi} dBm",
+        "title": "CLT word clock found",
+        "description": "Found: {name}\nAddress: {address}\nSignal: {rssi} dBm",
         "menu_options": {
           "identify": "Identify (clock switches off and on twice)",
           "initial_state": "Continue"
@@ -2336,8 +2336,8 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
         "data": { "address": "Uhr" }
       },
       "bluetooth_confirm": {
-        "title": "CLT-Wortuhr {name}",
-        "description": "Adresse: {address}\nSignal: {rssi} dBm",
+        "title": "CLT-Wortuhr gefunden",
+        "description": "Gefunden: {name}\nAdresse: {address}\nSignal: {rssi} dBm",
         "menu_options": {
           "identify": "Identifizieren (Uhr schaltet zweimal aus und ein)",
           "initial_state": "Weiter"
@@ -5336,6 +5336,9 @@ git commit -m "Add set_assumed_state service"
 """Tests for the config and options flow."""
 
 import asyncio
+import json
+from pathlib import Path
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -5365,6 +5368,8 @@ from .conftest import ADDRESS, NAME, make_service_info
 
 FLOW = "custom_components.clt_wortuhr.config_flow"
 OTHER = "AA:BB:CC:DD:EE:02"
+TRANSLATIONS = Path(__file__).parents[2] / "custom_components" / DOMAIN / "translations"
+PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
 
 @pytest.fixture(autouse=True)
@@ -5601,6 +5606,85 @@ async def test_flow_translations(hass: HomeAssistant, language: str) -> None:
         assert f"{prefix}.{key}" in options, f"{language}: {key} missing"
 
 
+def _strings(value: object) -> list[str]:
+    """All strings of a translation subtree."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _strings(item)]
+    return []
+
+
+def _placeholders(*texts: str) -> set[str]:
+    return {name for text in texts for name in PLACEHOLDER.findall(text)}
+
+
+def _config_strings(language: str) -> dict:
+    return json.loads((TRANSLATIONS / f"{language}.json").read_text(encoding="utf-8"))["config"]
+
+
+def _assert_placeholders_passed(result: dict) -> None:
+    """The frontend fails on a placeholder the result does not pass (MISSING_VALUE)."""
+    passed = set(result.get("description_placeholders") or {})
+    for language in ("en", "de"):
+        config = _config_strings(language)
+        if result["type"] is FlowResultType.ABORT:
+            name = result["reason"]
+            texts = [config["abort"][name]]
+        else:
+            name = result["step_id"]
+            step = config["step"][name]
+            assert not _placeholders(step.get("title", "")), f"{language}: title of {name} has placeholders"
+            texts = [*_strings(step), *(config["error"][error] for error in (result.get("errors") or {}).values())]
+        missing = _placeholders(*texts) - passed
+        assert not missing, f"{language}: {name} does not pass {missing}"
+
+
+async def test_every_shown_step_passes_its_placeholders(hass: HomeAssistant) -> None:
+    configure = hass.config_entries.flow.async_configure
+    results = []
+    with patch(f"{FLOW}.async_discovered_service_info", return_value=[make_service_info()]):
+        results.append(await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER}))
+    flow_id = results[-1]["flow_id"]
+    results.append(await configure(flow_id, {"address": ADDRESS}))
+    for error in (CltConnectionError("x", sent=1), CltConnectionError("x")):
+        with patch(f"{FLOW}.async_identify", AsyncMock(side_effect=error)):
+            results.append(await configure(flow_id, {"next_step_id": "identify"}))
+        results.append(await configure(flow_id, {}))
+    with patch(f"{FLOW}.async_identify", AsyncMock()):
+        results.append(await configure(flow_id, {"next_step_id": "identify"}))
+    results.append(await configure(flow_id, {}))
+    results.append(await configure(flow_id, {"next_step_id": "initial_state"}))
+    results.append(
+        await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info(address=OTHER)
+        )
+    )
+    results.append(
+        await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info(address=OTHER)
+        )
+    )
+    configured = "AA:BB:CC:DD:EE:03"
+    MockConfigEntry(domain=DOMAIN, unique_id=configured, data={"address": configured}).add_to_hass(hass)
+    results.append(
+        await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=make_service_info(address=configured)
+        )
+    )
+    with patch(f"{FLOW}.async_discovered_service_info", return_value=[]):
+        results.append(await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER}))
+
+    for result in results:
+        _assert_placeholders_passed(result)
+    config = _config_strings("en")
+    assert {r["step_id"] for r in results if r["type"] is not FlowResultType.ABORT} == set(config["step"])
+    assert {r["reason"] for r in results if r["type"] is FlowResultType.ABORT} == set(config["abort"])
+    assert {e for r in results for e in (r.get("errors") or {}).values()} == set(config["error"])
+    for progress in hass.config_entries.flow.async_progress():
+        assert _placeholders(config["flow_title"]) <= set(progress["context"]["title_placeholders"])
+
+
 async def test_options_flow(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(domain=DOMAIN, unique_id=ADDRESS, data={"address": ADDRESS})
     entry.add_to_hass(hass)
@@ -5821,15 +5905,10 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_bluetooth_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        assert self._discovery is not None
         return self.async_show_menu(
             step_id="bluetooth_confirm",
             menu_options=["identify", "initial_state"],
-            description_placeholders={
-                "name": _display_name(self._discovery),
-                "address": self._discovery.address,
-                "rssi": str(self._discovery.rssi),
-            },
+            description_placeholders=self._placeholders(),
         )
 
     async def async_step_identify(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -5844,7 +5923,12 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
             errors["base"] = "identify_incomplete" if err.sent > 0 else "cannot_connect"
         except TimeoutError:
             errors["base"] = "cannot_connect"
-        return self.async_show_form(step_id="identify", data_schema=vol.Schema({}), errors=errors)
+        return self.async_show_form(
+            step_id="identify",
+            data_schema=vol.Schema({}),
+            errors=errors,
+            description_placeholders=self._placeholders(),
+        )
 
     async def async_step_initial_state(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         assert self._discovery is not None
@@ -5872,7 +5956,21 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
                     ),
                 }
             ),
+            description_placeholders=self._placeholders(),
         )
+
+    def _placeholders(self) -> dict[str, str]:
+        """Placeholders for every step shown after the clock was chosen.
+
+        Each step passes all of them, so a translation may use any of them: the
+        frontend shows an error instead of a text with a missing placeholder.
+        """
+        assert self._discovery is not None
+        return {
+            "name": _display_name(self._discovery),
+            "address": self._discovery.address,
+            "rssi": str(self._discovery.rssi),
+        }
 
 
 class CltOptionsFlow(OptionsFlow):

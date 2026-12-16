@@ -120,15 +120,10 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_bluetooth_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        assert self._discovery is not None
         return self.async_show_menu(
             step_id="bluetooth_confirm",
             menu_options=["identify", "initial_state"],
-            description_placeholders={
-                "name": _display_name(self._discovery),
-                "address": self._discovery.address,
-                "rssi": str(self._discovery.rssi),
-            },
+            description_placeholders=self._placeholders(),
         )
 
     async def async_step_identify(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -143,7 +138,12 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
             errors["base"] = "identify_incomplete" if err.sent > 0 else "cannot_connect"
         except TimeoutError:
             errors["base"] = "cannot_connect"
-        return self.async_show_form(step_id="identify", data_schema=vol.Schema({}), errors=errors)
+        return self.async_show_form(
+            step_id="identify",
+            data_schema=vol.Schema({}),
+            errors=errors,
+            description_placeholders=self._placeholders(),
+        )
 
     async def async_step_initial_state(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         assert self._discovery is not None
@@ -171,7 +171,21 @@ class CltConfigFlow(ConfigFlow, domain=DOMAIN):
                     ),
                 }
             ),
+            description_placeholders=self._placeholders(),
         )
+
+    def _placeholders(self) -> dict[str, str]:
+        """Placeholders for every step shown after the clock was chosen.
+
+        Each step passes all of them, so a translation may use any of them: the
+        frontend shows an error instead of a text with a missing placeholder.
+        """
+        assert self._discovery is not None
+        return {
+            "name": _display_name(self._discovery),
+            "address": self._discovery.address,
+            "rssi": str(self._discovery.rssi),
+        }
 
 
 class CltOptionsFlow(OptionsFlow):

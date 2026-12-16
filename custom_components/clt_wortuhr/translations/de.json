@@ -7,8 +7,8 @@
         "data": { "address": "Uhr" }
       },
       "bluetooth_confirm": {
-        "title": "CLT-Wortuhr {name}",
-        "description": "Adresse: {address}\nSignal: {rssi} dBm",
+        "title": "CLT-Wortuhr gefunden",
+        "description": "Gefunden: {name}\nAdresse: {address}\nSignal: {rssi} dBm",
         "menu_options": {
           "identify": "Identifizieren (die Uhr schaltet viermal zwischen an und aus um)",
           "initial_state": "Weiter"

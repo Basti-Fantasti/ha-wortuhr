@@ -7,8 +7,8 @@
         "data": { "address": "Clock" }
       },
       "bluetooth_confirm": {
-        "title": "CLT word clock {name}",
-        "description": "Address: {address}\nSignal: {rssi} dBm",
+        "title": "CLT word clock found",
+        "description": "Found: {name}\nAddress: {address}\nSignal: {rssi} dBm",
         "menu_options": {
           "identify": "Identify (the clock toggles on and off four times)",
           "initial_state": "Continue"
