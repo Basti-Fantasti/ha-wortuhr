@@ -44,6 +44,7 @@ Die Region zeigt die Uhr nach einem Druck auf REGION an der Fernbedienung. Nach 
 | Entität | Typ | Funktion |
 |---|---|---|
 | Wortuhr | `light` | Ein/Aus, 7 Farben, Effekt Regenbogen, Helligkeit |
+| Farbe | `select` | Rot, Gelb, Grün, Hellblau, Dunkelblau, Pink, Weiß, Regenbogen |
 | Übergang | `select` | Normal, Fade, Matrix, Slide |
 | Region | `select`, Konfiguration | DE, DE SW, DE BA, DE SA, CH, CH X, EN, FR, IT, NL, ES |
 | Lichtsensor (automatische Helligkeit) | `switch`, Konfiguration | an: Helligkeit automatisch, aus: manuell |
@@ -55,7 +56,7 @@ Hinweise:
 
 - **Farbe:** Eine angeforderte Farbe wird auf die nächste der 7 Uhrfarben gerundet: Rot, Grün, Dunkelblau, Pink, Weiß, Hellblau, Gelb.
 - **Ausgeschaltete Uhr:** Sie ignoriert alle Tasten außer Ein/Aus. Farbe, Übergang, Region, Lichtsensor und Helligkeit lassen sich nur bei eingeschalteter Uhr setzen.
-  Das Licht mit einer Farbe einzuschalten funktioniert: Die Integration schaltet erst ein und sendet dann die Farbe.
+  Eine Farbe über das Licht oder die Auswahl Farbe zu setzen funktioniert trotzdem: Die Integration schaltet erst ein und sendet dann die Farbe.
 - **Helligkeit:** Sie wirkt nur bei manueller Helligkeit. Steht der Lichtsensor auf automatisch, schaltet die Integration ihn vorher selbst auf manuell.
   Die Integration fährt erst auf die niedrigste Stufe und zählt dann hoch. Das dauert je nach Stufenzahl einige Sekunden.
   Auf der niedrigsten Stufe sind die Buchstaben aus. Diese Stufe erreicht nur die Taste Dunkler.

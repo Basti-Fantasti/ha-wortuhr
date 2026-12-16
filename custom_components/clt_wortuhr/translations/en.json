@@ -67,6 +67,13 @@
       }
     },
     "select": {
+      "color": {
+        "name": "Color",
+        "state": {
+          "red": "Red", "yellow": "Yellow", "green": "Green", "light_blue": "Light blue", "dark_blue": "Dark blue",
+          "pink": "Pink", "white": "White", "rainbow": "Rainbow"
+        }
+      },
       "transition": {
         "name": "Transition",
         "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }

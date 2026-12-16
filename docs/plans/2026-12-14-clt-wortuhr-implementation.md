@@ -2239,6 +2239,13 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
       }
     },
     "select": {
+      "color": {
+        "name": "Color",
+        "state": {
+          "red": "Red", "yellow": "Yellow", "green": "Green", "light_blue": "Light blue", "dark_blue": "Dark blue",
+          "pink": "Pink", "white": "White", "rainbow": "Rainbow"
+        }
+      },
       "transition": {
         "name": "Transition",
         "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
@@ -2391,6 +2398,13 @@ SERVICE_SET_ASSUMED_STATE: Final = "set_assumed_state"
       }
     },
     "select": {
+      "color": {
+        "name": "Farbe",
+        "state": {
+          "red": "Rot", "yellow": "Gelb", "green": "Grün", "light_blue": "Hellblau", "dark_blue": "Dunkelblau",
+          "pink": "Pink", "white": "Weiß", "rainbow": "Regenbogen"
+        }
+      },
       "transition": {
         "name": "Übergang",
         "state": { "normal": "Normal", "fade": "Fade", "matrix": "Matrix", "slide": "Slide" }
@@ -4130,6 +4144,7 @@ git commit -m "Add light entity with assumed state, colors and brightness"
 - Modify: `custom_components/clt_wortuhr/select.py`
 - Modify: `custom_components/clt_wortuhr/switch.py`
 - Modify: `custom_components/clt_wortuhr/coordinator.py` (`async_set_transition`, siehe Task 11)
+- Modify: `custom_components/clt_wortuhr/translations/en.json`, `translations/de.json` (`entity.select.color`, Task 9 zeigt die vollständigen Dateien)
 - Test: `tests/ha/test_select_switch.py`
 - Modify: `tests/ha/test_coordinator.py` (Fall `transition` in `test_commands_refused_while_clock_is_off`)
 
@@ -4138,6 +4153,7 @@ git commit -m "Add light entity with assumed state, colors and brightness"
 ```python
 """Tests for the selects and the light sensor switch."""
 
+from homeassistant.components.light import ATTR_EFFECT, ATTR_HS_COLOR, DOMAIN as LIGHT_DOMAIN
 from homeassistant.components.select import ATTR_OPTION, DOMAIN as SELECT_DOMAIN, SERVICE_SELECT_OPTION
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.const import (
@@ -4215,6 +4231,69 @@ async def test_select_same_region_sends_nothing(
     assert hass.states.get(entity_id).state == "de"
 
 
+async def test_select_color_options(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    state = hass.states.get(entity_id_for(hass, SELECT_DOMAIN, "color"))
+    assert state.state == "white"
+    assert state.attributes["options"] == [
+        "red", "yellow", "green", "light_blue", "dark_blue", "pink", "white", "rainbow"
+    ]
+    assert state.attributes["icon"] == "mdi:palette"
+
+
+@pytest.mark.parametrize(
+    ("option", "command"), [("green", Command.GREEN), ("rainbow", Command.RAINBOW)]
+)
+async def test_select_color_while_on(
+    hass: HomeAssistant,
+    setup_entry: MockConfigEntry,
+    fake_clients: list[FakeClient],
+    option: str,
+    command: Command,
+) -> None:
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "color")
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: option}, blocking=True
+    )
+    assert fake_clients[0].calls == [([command], None, False)]
+    assert setup_entry.runtime_data.state.color is command
+    assert hass.states.get(entity_id).state == option
+
+
+async def test_select_color_switches_the_clock_on_first(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    setup_entry.runtime_data.set_assumed(power=False)
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "color")
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "pink"}, blocking=True
+    )
+    # Like the light: POWER and the color go out as one job.
+    assert fake_clients[0].calls == [([Command.POWER, Command.PINK], None, False)]
+    assert setup_entry.runtime_data.state.power is True
+    assert hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock")).state == "on"
+    assert hass.states.get(entity_id).state == "pink"
+
+
+async def test_select_color_and_light_share_the_color(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    select = entity_id_for(hass, SELECT_DOMAIN, "color")
+    light = entity_id_for(hass, LIGHT_DOMAIN, "clock")
+    await hass.services.async_call(
+        LIGHT_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: light, ATTR_HS_COLOR: (200, 100)}, blocking=True
+    )
+    assert hass.states.get(select).state == "light_blue"
+    await hass.services.async_call(
+        LIGHT_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: light, ATTR_EFFECT: "rainbow"}, blocking=True
+    )
+    assert hass.states.get(select).state == "rainbow"
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: select, ATTR_OPTION: "yellow"}, blocking=True
+    )
+    assert hass.states.get(light).attributes["clock_color"] == "yellow"
+    assert hass.states.get(light).attributes[ATTR_EFFECT] == "off"
+
+
 async def test_ldr_switch_presses_twice_only_on_change(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
@@ -4262,7 +4341,12 @@ async def test_refused_while_clock_is_off(
 
 @pytest.mark.parametrize(
     ("domain", "key"),
-    [(SELECT_DOMAIN, "transition"), (SELECT_DOMAIN, "region"), (SWITCH_DOMAIN, "ldr")],
+    [
+        (SELECT_DOMAIN, "color"),
+        (SELECT_DOMAIN, "transition"),
+        (SELECT_DOMAIN, "region"),
+        (SWITCH_DOMAIN, "ldr"),
+    ],
 )
 async def test_assumed_state_flag(
     hass: HomeAssistant, setup_entry: MockConfigEntry, domain: str, key: str
@@ -4273,6 +4357,7 @@ async def test_assumed_state_flag(
 @pytest.mark.parametrize(
     ("domain", "key", "category"),
     [
+        (SELECT_DOMAIN, "color", None),
         (SELECT_DOMAIN, "transition", None),
         (SELECT_DOMAIN, "region", EntityCategory.CONFIG),
         (SWITCH_DOMAIN, "ldr", EntityCategory.CONFIG),
@@ -4294,7 +4379,7 @@ Expected: FAIL (`select transition not registered`, `switch ldr not registered` 
 **Step 3: `select.py`**
 
 ```python
-"""Select entities for the word transition and the region (language) setting."""
+"""Select entities for the color, the word transition and the region (language) setting."""
 
 from __future__ import annotations
 
@@ -4307,6 +4392,19 @@ from . import CltConfigEntry
 from .entity import CltEntity
 from .protocol import REGIONS, TRANSITION_COMMANDS, Command
 
+COLOR_OPTIONS: dict[str, Command] = {
+    command.name.lower(): command
+    for command in (
+        Command.RED,
+        Command.YELLOW,
+        Command.GREEN,
+        Command.LIGHT_BLUE,
+        Command.DARK_BLUE,
+        Command.PINK,
+        Command.WHITE,
+        Command.RAINBOW,
+    )
+}
 OPTIONS: dict[str, Command] = {command.name.lower(): command for command in TRANSITION_COMMANDS}
 REGION_OPTIONS: list[str] = [region.lower() for region in REGIONS]
 
@@ -4316,10 +4414,28 @@ async def async_setup_entry(
 ) -> None:
     async_add_entities(
         [
+            CltColorSelect(entry.runtime_data, "color"),
             CltTransitionSelect(entry.runtime_data, "transition"),
             CltRegionSelect(entry.runtime_data, "region"),
         ]
     )
+
+
+class CltColorSelect(CltEntity, SelectEntity):
+    """The 7 clock colors and rainbow, the same color the light shows."""
+
+    _attr_assumed_state = True
+    _attr_icon = "mdi:palette"
+    _attr_options = list(COLOR_OPTIONS)
+
+    @property
+    def current_option(self) -> str | None:
+        color = self._device.state.color
+        return next((option for option, command in COLOR_OPTIONS.items() if command is color), None)
+
+    async def async_select_option(self, option: str) -> None:
+        # Like the light: a clock that is off is switched on first, in the same job.
+        await self._device.async_set_power(True, [COLOR_OPTIONS[option]])
 
 
 class CltTransitionSelect(CltEntity, SelectEntity):

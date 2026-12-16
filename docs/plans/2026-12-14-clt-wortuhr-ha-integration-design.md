@@ -153,6 +153,7 @@ Normal/Fade/Matrix/Slide sind Übergangsanimationen und bekommen ein eigenes
 |---|---|---|---|
 | Wortuhr | `light` (HS + Helligkeit) | Ein/Aus, 7 Farben, Heller/Dunkler | angenommen |
 | Effekt „Regenbogen“ | `light`-Effekt | RGB | angenommen |
+| Farbe | `select` (7 Farben, Regenbogen) | wie das Licht: erst POWER, falls aus, dann die Farbe | angenommen |
 | Übergang | `select` (Normal/Fade/Matrix/Slide) | je ein Code | angenommen |
 | Region | `select` (11 Einträge) | 1 + n × REGION | angenommen |
 | Lichtsensor (LDR) | `switch` (an = automatisch) | 2 × LDR | angenommen |

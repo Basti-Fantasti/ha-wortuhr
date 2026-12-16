@@ -1,5 +1,6 @@
 """Tests for the selects and the light sensor switch."""
 
+from homeassistant.components.light import ATTR_EFFECT, ATTR_HS_COLOR, DOMAIN as LIGHT_DOMAIN
 from homeassistant.components.select import ATTR_OPTION, DOMAIN as SELECT_DOMAIN, SERVICE_SELECT_OPTION
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.const import (
@@ -77,6 +78,69 @@ async def test_select_same_region_sends_nothing(
     assert hass.states.get(entity_id).state == "de"
 
 
+async def test_select_color_options(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:
+    state = hass.states.get(entity_id_for(hass, SELECT_DOMAIN, "color"))
+    assert state.state == "white"
+    assert state.attributes["options"] == [
+        "red", "yellow", "green", "light_blue", "dark_blue", "pink", "white", "rainbow"
+    ]
+    assert state.attributes["icon"] == "mdi:palette"
+
+
+@pytest.mark.parametrize(
+    ("option", "command"), [("green", Command.GREEN), ("rainbow", Command.RAINBOW)]
+)
+async def test_select_color_while_on(
+    hass: HomeAssistant,
+    setup_entry: MockConfigEntry,
+    fake_clients: list[FakeClient],
+    option: str,
+    command: Command,
+) -> None:
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "color")
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: option}, blocking=True
+    )
+    assert fake_clients[0].calls == [([command], None, False)]
+    assert setup_entry.runtime_data.state.color is command
+    assert hass.states.get(entity_id).state == option
+
+
+async def test_select_color_switches_the_clock_on_first(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    setup_entry.runtime_data.set_assumed(power=False)
+    entity_id = entity_id_for(hass, SELECT_DOMAIN, "color")
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: entity_id, ATTR_OPTION: "pink"}, blocking=True
+    )
+    # Like the light: POWER and the color go out as one job.
+    assert fake_clients[0].calls == [([Command.POWER, Command.PINK], None, False)]
+    assert setup_entry.runtime_data.state.power is True
+    assert hass.states.get(entity_id_for(hass, LIGHT_DOMAIN, "clock")).state == "on"
+    assert hass.states.get(entity_id).state == "pink"
+
+
+async def test_select_color_and_light_share_the_color(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    select = entity_id_for(hass, SELECT_DOMAIN, "color")
+    light = entity_id_for(hass, LIGHT_DOMAIN, "clock")
+    await hass.services.async_call(
+        LIGHT_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: light, ATTR_HS_COLOR: (200, 100)}, blocking=True
+    )
+    assert hass.states.get(select).state == "light_blue"
+    await hass.services.async_call(
+        LIGHT_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: light, ATTR_EFFECT: "rainbow"}, blocking=True
+    )
+    assert hass.states.get(select).state == "rainbow"
+    await hass.services.async_call(
+        SELECT_DOMAIN, SERVICE_SELECT_OPTION, {ATTR_ENTITY_ID: select, ATTR_OPTION: "yellow"}, blocking=True
+    )
+    assert hass.states.get(light).attributes["clock_color"] == "yellow"
+    assert hass.states.get(light).attributes[ATTR_EFFECT] == "off"
+
+
 async def test_ldr_switch_presses_twice_only_on_change(
     hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
 ) -> None:
@@ -124,7 +188,12 @@ async def test_refused_while_clock_is_off(
 
 @pytest.mark.parametrize(
     ("domain", "key"),
-    [(SELECT_DOMAIN, "transition"), (SELECT_DOMAIN, "region"), (SWITCH_DOMAIN, "ldr")],
+    [
+        (SELECT_DOMAIN, "color"),
+        (SELECT_DOMAIN, "transition"),
+        (SELECT_DOMAIN, "region"),
+        (SWITCH_DOMAIN, "ldr"),
+    ],
 )
 async def test_assumed_state_flag(
     hass: HomeAssistant, setup_entry: MockConfigEntry, domain: str, key: str
@@ -135,6 +204,7 @@ async def test_assumed_state_flag(
 @pytest.mark.parametrize(
     ("domain", "key", "category"),
     [
+        (SELECT_DOMAIN, "color", None),
         (SELECT_DOMAIN, "transition", None),
         (SELECT_DOMAIN, "region", EntityCategory.CONFIG),
         (SWITCH_DOMAIN, "ldr", EntityCategory.CONFIG),
