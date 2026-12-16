@@ -19,7 +19,7 @@ from custom_components.clt_wortuhr.const import (
 )
 from custom_components.clt_wortuhr.coordinator import CltDevice
 from custom_components.clt_wortuhr.entity import CltEntity
-from custom_components.clt_wortuhr.protocol import Command
+from custom_components.clt_wortuhr.protocol import Command, encode
 
 from .conftest import ADDRESS, NAME, FakeClient, make_service_info, wait_until_held
 
@@ -270,3 +270,17 @@ async def test_entities_link_the_bluetooth_connection(
     assert entity.device_info is not None
     assert entity.device_info["connections"] == {(CONNECTION_BLUETOOTH, ADDRESS)}
     assert entity.unique_id == f"{ADDRESS}_power"
+
+
+async def test_client_fills_with_the_assumed_transition(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, fake_clients: list[FakeClient]
+) -> None:
+    # Repeating the current transition changes nothing on the clock.
+    device: CltDevice = setup_entry.runtime_data
+    filler = fake_clients[0].filler
+    assert filler is not None
+    assert filler() is Command.NORMAL
+    device.set_assumed(transition=Command.FADE)
+    assert encode(filler()) == encode(Command.FADE)
+    await device.async_set_transition(Command.MATRIX)
+    assert filler() is Command.MATRIX

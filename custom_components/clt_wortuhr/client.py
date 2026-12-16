@@ -2,7 +2,7 @@
 
 Keeps a connection (or connects on demand), serializes all writes through a
 queue with a pause between commands and retries a failed write once after a
-reconnect. Writes a filler where the clock would lose a command (protocol.FILLER).
+reconnect. Writes a harmless filler key where the clock would lose a command.
 Has no Home Assistant dependency so it can be tested on its own.
 """
 
@@ -23,7 +23,7 @@ from bleak_retry_connector import (
     establish_connection,
 )
 
-from .protocol import CHAR_UUID, FILLER, FILLER_PAUSE, FILLER_PERIOD, Command, encode
+from .protocol import CHAR_UUID, FILLER_PAUSE, FILLER_PERIOD, Command, encode
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,6 +80,7 @@ class CltClient:
         connector: Connector | None = None,
         on_sent: Callable[[Command], None] | None = None,
         sleep: Sleep = asyncio.sleep,
+        filler: Callable[[], Command] = lambda: Command.NORMAL,
     ) -> None:
         self._name = name
         self._device_provider = device_provider
@@ -90,6 +91,9 @@ class CltClient:
         self._connector = connector or self._establish
         self._on_sent = on_sent
         self._sleep = sleep
+        # Returns the key written where the clock would lose a command. It must
+        # change nothing on the clock, e.g. the transition already set.
+        self._filler = filler
         self._client: BleakClient | None = None
         self._jobs: deque[_Job] = deque()
         self._current: _Job | None = None
@@ -237,9 +241,9 @@ class CltClient:
                 if job.superseded:  # replaced while connecting
                     return False
                 # The clock would lose this write: a filler takes its place.
-                filler = self._writes > 0 and self._writes % FILLER_PERIOD == 0
-                data = FILLER if filler else encode(command)
-                await client.write_gatt_char(CHAR_UUID, data, response=False)
+                due = self._writes > 0 and self._writes % FILLER_PERIOD == 0
+                filler = self._filler() if due else None
+                await client.write_gatt_char(CHAR_UUID, encode(filler or command), response=False)
             except (*_CONNECTION_ERRORS, CltConnectionError) as err:
                 if job.sequence and index > 0:
                     await self._drop_connection()
@@ -251,8 +255,8 @@ class CltClient:
                 await self._drop_connection()
                 continue
             self._writes += 1
-            if filler:
-                self.history.append((time.time(), "FILLER"))
+            if filler is not None:
+                self.history.append((time.time(), f"FILLER {filler.name}"))
                 await self._sleep(min(self._delay, FILLER_PAUSE))
                 continue
             job.sent += 1

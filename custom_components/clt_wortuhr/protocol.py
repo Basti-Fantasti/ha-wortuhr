@@ -22,13 +22,12 @@ NAME_PATTERN = re.compile(r"BT\d")
 
 WHITE_SATURATION_LIMIT = 25.0
 
-# Hardware finding: the clock loses every 16th write of a BLE connection
-# (#17, #33, ...), whatever the pause between writes; the vendor app sends the
-# same format. The client writes FILLER in place of the lost write. It has the
-# length of a command, and 0 is no remote key, so the clock ignores it should
-# the count ever be off.
+# Hardware finding: the clock loses every 16th valid command of a BLE
+# connection (#17, #33, ...), whatever the pause between writes; the vendor app
+# sends the same format. An invalid code is ignored and not counted, so the
+# client writes a real key in place of the lost command: the current
+# transition, which changes nothing when sent again.
 FILLER_PERIOD = 16
-FILLER = b"00000000\n"
 # Seconds between filler and command, at most: a long command delay after the
 # filler would break the ~1.5 s window of an LDR or REGION sequence.
 FILLER_PAUSE = 0.15

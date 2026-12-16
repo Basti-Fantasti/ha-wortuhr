@@ -118,9 +118,18 @@ unabhängig von der Pause. Ein neuer Verbindungsaufbau startet die Zählung neu.
 sendet dasselbe Format, geprüft wurde sie darauf nicht. Alle Befehle haben 8 Ziffern. Ob die Uhr Befehle
 oder Bytes zählt (16 × 9 = 144), lässt sich daher nicht unterscheiden.
 
-Abhilfe: `CltClient` zählt die Schreibvorgänge der aktuellen Verbindung. Vor jedem Schreibvorgang,
-der verloren ginge, schreibt er einen Füllbefehl `00000000\n`. Er ist 9 Byte lang wie ein echter
-Befehl. Der Wert 0 ist keine Taste der Fernbedienung. Nach dem Füllbefehl wartet er die Befehlspause
-ab, höchstens aber 150 ms, damit Lichtsensor und Region ihr 1,5-s-Fenster behalten. Dann folgt der
-eigentliche Befehl. Der Füllbefehl ändert den angenommenen Zustand nicht und steht in der Diagnose
-als `FILLER`.
+Erster Versuch (Commit 03f9e82): Vor dem 17. Schreibvorgang ging ein Füllbefehl `00000000\n`
+hinaus, 9 Byte wie ein echter Befehl. Der Nachtest lief nach einem Neustart von Home Assistant
+auf einer neuen Verbindung ohne vorherige Befehle. Eine Fahrt auf 100 % (12 × Dunkler, 9 × Heller)
+endete trotzdem eine Stufe zu niedrig. Der Füllbefehl war dabei Schreibvorgang Nr. 17.
+
+Ergebnis daraus: Die Uhr zählt nur gültige Befehle. Einen ungültigen Code verwirft sie, ohne ihn zu
+zählen. Verloren geht also der 17., 33., 49. … gültige Befehl der Verbindung.
+
+Abhilfe: `CltClient` zählt die Schreibvorgänge der aktuellen Verbindung, Füllbefehle mitgezählt.
+Vor jedem Befehl, der verloren ginge, sendet er den aktuell angenommenen Übergang (Normal, Fade,
+Matrix oder Slide) noch einmal. Diese Taste ist gültig und ändert an der Uhr nichts, wenn sie
+wiederholt wird. Nach dem Füllbefehl wartet er die Befehlspause ab, höchstens aber 150 ms.
+So behalten Lichtsensor und Region ihr 1,5-s-Fenster. Dann folgt der eigentliche Befehl. Der Füllbefehl
+ändert den angenommenen Zustand nicht und steht in der Diagnose als `FILLER <Name>`, zum Beispiel
+`FILLER NORMAL`.

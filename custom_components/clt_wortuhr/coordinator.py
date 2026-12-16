@@ -98,6 +98,7 @@ class CltDevice:
             command_delay=entry.options.get(CONF_COMMAND_DELAY_MS, DEFAULT_COMMAND_DELAY_MS) / 1000,
             keep_connected=self.keep_connected,
             on_sent=self._on_sent,
+            filler=lambda: self.state.transition,
         )
 
     # ------------------------------------------------------------- lifecycle

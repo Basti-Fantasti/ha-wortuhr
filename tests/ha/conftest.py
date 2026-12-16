@@ -70,9 +70,12 @@ class FakeClient:
         command_delay: float,
         keep_connected: bool,
         on_sent: Callable[[Command], None],
+        filler: Callable[[], Command] | None = None,
         **_: object,
     ) -> None:
         self.device_provider = device_provider
+        # Called by CltClient for the command written where the clock would lose one.
+        self.filler = filler
         self.command_delay = command_delay
         self.keep_connected = keep_connected
         self.sent: list[Command] = []

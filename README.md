@@ -122,7 +122,7 @@ Unter Einstellungen → Geräte & Dienste → CLT Wortuhr → Konfigurieren:
 | Verbindung halten | an | an/aus | aus: nur zum Senden verbinden und nach 30 Sekunden trennen |
 
 Im Test gingen Befehle erst bei Pausen unter etwa 60 ms verloren. Die 150 ms lassen Reserve für den Bluetooth-Stack von Home Assistant.
-Unabhängig von der Pause verliert die Uhr jeden 16. Befehl einer Bluetooth-Verbindung. Die Integration sendet an dieser Stelle einen Füllbefehl, den die Uhr ignoriert. Er erscheint in der Diagnose als `FILLER`.
+Unabhängig von der Pause verliert die Uhr jeden 16. Befehl einer Bluetooth-Verbindung. Die Integration sendet an dieser Stelle den aktuell eingestellten Übergang noch einmal. Das ändert an der Uhr nichts. In der Diagnose erscheint er als `FILLER <Name>`, zum Beispiel `FILLER NORMAL`.
 Mehr als 1000 ms sind nicht möglich: Lichtsensor und Region brauchen mehrere Tastendrücke im Abstand von höchstens etwa 1,5 Sekunden.
 
 Eine geänderte Option lädt die Integration neu.

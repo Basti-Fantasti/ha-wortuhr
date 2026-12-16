@@ -8,7 +8,8 @@ import pytest
 from bleak.exc import BleakError
 
 from custom_components.clt_wortuhr.client import SEQUENCE_SETTLE, CltClient, CltConnectionError
-from custom_components.clt_wortuhr.protocol import FILLER, FILLER_PAUSE, FILLER_PERIOD, Command, encode
+from custom_components.clt_wortuhr import protocol
+from custom_components.clt_wortuhr.protocol import FILLER_PAUSE, FILLER_PERIOD, Command, encode
 
 real_sleep = asyncio.sleep
 
@@ -574,14 +575,18 @@ async def test_poke_skips_backoff_sleep() -> None:
 ROTATION = [Command.RED, Command.GREEN, Command.DARK_BLUE, Command.PINK, Command.WHITE]
 
 
+# Without a filler argument the client repeats NORMAL, the default transition.
+FILLER = encode(Command.NORMAL)
+
+
 def numbered(count: int) -> list[Command]:
     return [ROTATION[i % len(ROTATION)] for i in range(count)]
 
 
 def test_filler_constants() -> None:
+    # The clock counts valid commands only, so there is no invalid filler code.
     assert FILLER_PERIOD == 16
-    assert FILLER == b"00000000\n"
-    assert len(FILLER) == len(encode(Command.POWER))
+    assert not hasattr(protocol, "FILLER")
 
 
 async def test_filler_before_every_16th_write_of_a_connection() -> None:
@@ -600,7 +605,7 @@ async def test_filler_before_every_16th_write_of_a_connection() -> None:
     # The filler is followed by the command delay, capped at FILLER_PAUSE.
     assert sleeps.calls == [0.15] * 42
     names = [c.name for c in commands]
-    expected_log = names[:16] + ["FILLER"] + names[16:31] + ["FILLER"] + names[31:]
+    expected_log = names[:16] + ["FILLER NORMAL"] + names[16:31] + ["FILLER NORMAL"] + names[31:]
     assert [name for _, name in client.history] == expected_log[-20:]
 
 
@@ -694,3 +699,23 @@ async def test_filler_counts_in_a_sequence_job_but_not_in_its_sent_count() -> No
         await job
     assert info.value.sent == 2
     assert fake.writes[15:] == [encode(Command.LDR), FILLER, encode(Command.LDR)]
+
+
+async def test_filler_is_the_command_the_filler_callback_returns() -> None:
+    fake = FakeBleakClient()
+    sent: list[Command] = []
+    current = [Command.FADE]
+    client = make_client(FakeConnector(fake), on_sent=sent.append, filler=lambda: current[0])
+    await client.start()
+    assert await client.send(numbered(17)) is True
+    current[0] = Command.SLIDE
+    assert await client.send(numbered(16)) is True
+    await client.stop()
+    real = [encode(c) for c in numbered(17)]
+    more = [encode(c) for c in numbered(16)]
+    # Write #17 and #33; the callback is asked at the time of each filler.
+    assert fake.writes == real[:16] + [encode(Command.FADE)] + real[16:] + more[:14] + [
+        encode(Command.SLIDE)
+    ] + more[14:]
+    assert sent == [*numbered(17), *numbered(16)]
+    assert [name for _, name in client.history][-3:] == ["FILLER SLIDE", *(c.name for c in numbered(16)[14:])]
